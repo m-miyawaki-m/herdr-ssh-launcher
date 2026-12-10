@@ -29,19 +29,31 @@ WSLにはPython 3.9以降とherdrが必要です。ランチャーはherdrをSSH
 ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes desktop-wsl2 whoami
 ```
 
-### 2. PRのコードを取得して起動する
+### 2. Windowsに .NET 8 SDK を入れる
 
 WindowsにGit、Windows Terminal、Windows OpenSSH Client、**.NET 8 SDK** が必要です。 `dotnet --list-sdks` で `8.0.` から始まるSDKが表示されることを確認してください。
+
+SDKの一覧が空か、`dotnet run` で `No .NET SDKs were found` と表示された場合は、WindowsのコマンドプロンプトまたはPowerShellで次を実行します。
+
+```powershell
+winget install --id Microsoft.DotNet.SDK.8 --exact
+```
+
+インストール後に端末を開き直し、`dotnet --list-sdks` に `8.0.xxx` が表示されることを確認します。
+
+### 3. コードを取得して起動する
 
 PowerShellで、保存したい親フォルダーに移動して実行します。GitHubで認証を求められた場合は、リポジトリにアクセスできるアカウントで認証してください。
 
 ```powershell
-git clone --branch review/winforms-launcher https://github.com/m-miyawaki-m/herdr-ssh-launcher.git
+git clone https://github.com/m-miyawaki-m/herdr-ssh-launcher.git
 cd herdr-ssh-launcher
 dotnet run --project .\HerdrLauncher.csproj
 ```
 
-すでにクローン済みなら、リポジトリのフォルダーで `git fetch origin`、`git switch review/winforms-launcher` の順に実行してから起動します。
+すでにクローン済みなら、再取得は不要です。作業中の変更を確認したうえで、リポジトリのフォルダーで `git switch main`、`git pull --ff-only` の順に実行してから起動します。
+
+SDK導入後の初回実行では「.NET 8.0 へようこそ!」と表示されることがあります。HTTPS開発証明書を信頼する操作は、このランチャーの起動には不要です。ウィンドウが開いている間は、コマンドの入力待ちは戻りません。
 
 ## 画面の使い方
 
