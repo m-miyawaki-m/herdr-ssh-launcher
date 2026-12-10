@@ -1,0 +1,333 @@
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
+namespace HerdrLauncher;
+
+internal static class Program
+{
+    [STAThread]
+    private static void Main()
+    {
+        ApplicationConfiguration.Initialize();
+        try
+        {
+            Application.Run(new LauncherForm(Settings.Load()));
+        }
+        catch (Exception error) when (error is IOException or JsonException or ArgumentException or UnauthorizedAccessException)
+        {
+            MessageBox.Show(error.Message, "設定を読み込めません", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+    }
+}
+
+internal sealed record Settings(string Host = "desktop-wsl2", string Root = "~/dev")
+{
+    internal static Settings Load()
+    {
+        var file = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "HerdrSshLauncher", "settings.json");
+        var settings = new Settings();
+        if (File.Exists(file))
+        {
+            settings = JsonSerializer.Deserialize<Settings>(File.ReadAllText(file), Remote.Json)
+                ?? throw new ArgumentException("設定ファイルに Host と Root を指定してください。");
+        }
+
+        if (string.IsNullOrEmpty(settings.Host) || !Regex.IsMatch(settings.Host, @"\A[A-Za-z0-9][A-Za-z0-9._-]*\z"))
+            throw new ArgumentException("Host には SSH 設定のホスト別名を指定してください。");
+        if (string.IsNullOrEmpty(settings.Root))
+            throw new ArgumentException("Root には WSL の検索ルートを指定してください。");
+        return settings;
+    }
+}
+
+internal static class Remote
+{
+    internal static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+    private static readonly string Ssh = Path.Combine(Environment.SystemDirectory, "OpenSSH", "ssh.exe");
+    private static readonly string Script = ReadScript();
+
+    private static string ReadScript()
+    {
+        using var stream = typeof(Remote).Assembly.GetManifestResourceStream("HerdrLauncher.remote.py")
+            ?? throw new InvalidOperationException("リモート処理が見つかりません。");
+        using var reader = new StreamReader(stream);
+        return reader.ReadToEnd();
+    }
+
+    private static string Command(object request)
+    {
+        var script = Convert.ToBase64String(Encoding.UTF8.GetBytes(Script));
+        var data = Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(request, Json));
+        // Avoid embedded double quotes in the native argument passed by Windows PowerShell.
+        const string decoder = "exec(__import__(bytes([98,97,115,101,54,52]).decode()).b64decode(__import__(bytes([115,121,115]).decode()).argv.pop(1)))";
+        return $"python3 -c '{decoder}' {script} {data}";
+    }
+
+    internal static async Task<T> Query<T>(Settings settings, object request, CancellationToken closing)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(closing);
+        deadline.CancelAfter(TimeSpan.FromSeconds(15));
+        var info = new ProcessStartInfo(Ssh)
+        {
+            CreateNoWindow = true,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8
+        };
+        foreach (var arg in new[] { "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+                     "-o", "ConnectTimeout=8", settings.Host, Command(request) })
+            info.ArgumentList.Add(arg);
+
+        using var process = Process.Start(info) ?? throw new IOException("SSH を起動できません。");
+        var stdout = process.StandardOutput.ReadToEndAsync(deadline.Token);
+        var stderr = process.StandardError.ReadToEndAsync(deadline.Token);
+
+        try
+        {
+            await process.WaitForExitAsync(deadline.Token);
+            if (process.ExitCode != 0)
+                throw new IOException(Explain((await stderr).Trim(), process.ExitCode));
+            return JsonSerializer.Deserialize<T>(await stdout, Json)
+                ?? throw new JsonException("SSH の応答が空です。");
+        }
+        catch (OperationCanceledException)
+        {
+            if (!process.HasExited)
+            {
+                try { process.Kill(entireProcessTree: true); }
+                catch (InvalidOperationException) { }
+            }
+            if (closing.IsCancellationRequested)
+                throw;
+            throw new TimeoutException("SSH の取得処理がタイムアウトしました。再試行できます。");
+        }
+    }
+
+    private static string Explain(string stderr, int exitCode)
+    {
+        if (stderr.Contains("REMOTE HOST IDENTIFICATION HAS CHANGED", StringComparison.OrdinalIgnoreCase))
+            return "ホスト鍵が変更されました。接続先の指紋を確認してください。\n" + stderr;
+        if (stderr.Contains("Host key verification failed", StringComparison.OrdinalIgnoreCase))
+            return "ホスト鍵を検証できません。通常の端末で接続先の指紋を確認してください。\n" + stderr;
+        if (stderr.Contains("Permission denied", StringComparison.OrdinalIgnoreCase) && exitCode == 255)
+            return "SSH 認証に失敗しました。鍵または ssh-agent を確認してください。\n" + stderr;
+        return $"SSH または WSL 側の処理が終了しました (終了コード {exitCode})。\n{stderr}";
+    }
+
+    internal static void OpenTerminal(Settings settings, object request)
+    {
+        static string Quote(string value) => "'" + value.Replace("'", "''") + "'";
+        var command = $"& {Quote(Ssh)} '-t' '-o' 'BatchMode=no' '-o' 'StrictHostKeyChecking=yes' '-o' 'ConnectTimeout=8' "
+            + $"{Quote(settings.Host)} {Quote(Command(request))}\n"
+            + """
+              if ($LASTEXITCODE -eq 0) { exit 0 }
+              Write-Host "SSH または herdr が終了しました。上の出力を確認してください。"
+              [void](Read-Host "Enter で閉じる")
+              exit 1
+              """;
+        var payload = Convert.ToBase64String(Encoding.Unicode.GetBytes(command));
+        var info = new ProcessStartInfo("wt.exe") { UseShellExecute = false };
+        var powershell = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
+        foreach (var arg in new[] { "-w", "new", "new-tab", powershell, "-NoLogo", "-NoProfile",
+                     "-EncodedCommand", payload })
+            info.ArgumentList.Add(arg);
+        using var terminal = Process.Start(info) ?? throw new IOException("Windows Terminal を起動できません。");
+    }
+}
+
+internal sealed record Session(string Name, bool Running, string? ConnectionError)
+{
+    public override string ToString() =>
+        $"{Name}  [{(Running ? "稼働中" : ConnectionError is null ? "停止済み" : "判定不能")}]";
+}
+
+internal sealed record Snapshot(Session[] Sessions, bool CanAttach, string Version);
+
+internal sealed class LauncherForm : Form
+{
+    private readonly Settings settings;
+    private readonly CancellationTokenSource closing = new();
+    private readonly ListBox sessions = new() { Dock = DockStyle.Fill };
+    private readonly ComboBox projects = new() { Dock = DockStyle.Fill, DropDownStyle = ComboBoxStyle.DropDownList };
+    private readonly Button refresh = new() { Text = "更新", AutoSize = true };
+    private readonly Button attach = new() { Text = "再接続", AutoSize = true, Enabled = false };
+    private readonly Button create = new() { Text = "新規作成", AutoSize = true, Enabled = false };
+    private readonly TextBox status = new() { Dock = DockStyle.Fill, ReadOnly = true, Multiline = true, ScrollBars = ScrollBars.Vertical };
+    private bool busy;
+    private bool canAttach;
+    private string[] pendingNames = [];
+
+    internal LauncherForm(Settings settings)
+    {
+        this.settings = settings;
+        Text = $"herdr SSHランチャー — {settings.Host}";
+        ClientSize = new Size(620, 450);
+        MinimumSize = new Size(460, 340);
+        AutoScaleMode = AutoScaleMode.Dpi;
+
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(12), ColumnCount = 2, RowCount = 5 };
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 105));
+        AddWide(layout, new Label { Text = "セッション", AutoSize = true }, 0);
+        AddWide(layout, sessions, 1);
+        var buttons = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill };
+        buttons.Controls.AddRange([refresh, attach]);
+        AddWide(layout, buttons, 2);
+        projects.AccessibleName = "プロジェクト";
+        layout.Controls.Add(projects, 0, 3);
+        layout.Controls.Add(create, 1, 3);
+        AddWide(layout, status, 4);
+        Controls.Add(layout);
+
+        Shown += async (_, _) => await RefreshLists();
+        refresh.Click += async (_, _) => await RefreshLists();
+        sessions.SelectedIndexChanged += (_, _) => UpdateButtons();
+        projects.SelectedIndexChanged += (_, _) => UpdateButtons();
+        attach.Click += (_, _) => AttachSelected();
+        sessions.DoubleClick += (_, _) => AttachSelected();
+        create.Click += (_, _) => CreateSelected();
+        FormClosed += (_, _) => closing.Cancel();
+    }
+
+    private static void AddWide(TableLayoutPanel panel, Control control, int row)
+    {
+        panel.Controls.Add(control, 0, row);
+        panel.SetColumnSpan(control, 2);
+    }
+
+    private void UpdateButtons()
+    {
+        refresh.Enabled = !busy;
+        attach.Enabled = !busy && canAttach && sessions.SelectedItem is Session { Running: true };
+        create.Enabled = !busy && projects.SelectedItem is string && pendingNames.Length == 0;
+    }
+
+    private async Task RefreshLists()
+    {
+        if (busy)
+            return;
+        busy = true;
+        UpdateButtons();
+        var selectedSession = (sessions.SelectedItem as Session)?.Name;
+        var selectedProject = projects.SelectedItem as string;
+        sessions.Items.Clear();
+        projects.Items.Clear();
+        status.Text = "一覧を取得中…";
+        var sessionQuery = Read(async () =>
+        {
+            var data = await Remote.Query<Snapshot>(settings, new { action = "sessions" }, closing.Token);
+            if (data.Sessions is null || data.Version is null || data.Sessions.Any(row => row?.Name is null))
+                throw new JsonException("セッション一覧の形式が不正です。");
+            return data;
+        });
+        var projectQuery = Read(() => Remote.Query<string[]>(settings, new { action = "projects", root = settings.Root }, closing.Token));
+        var (snapshot, sessionError) = await sessionQuery;
+        var (projectNames, projectError) = await projectQuery;
+        if (closing.IsCancellationRequested)
+            return;
+
+        var messages = new List<string>();
+        canAttach = snapshot?.CanAttach == true;
+        if (snapshot is not null)
+        {
+            sessions.Items.AddRange(snapshot.Sessions);
+            sessions.SelectedItem = snapshot.Sessions.FirstOrDefault(row => row.Name == selectedSession);
+            messages.Add(snapshot.Sessions.Any(row => row.Running) ? snapshot.Version : "稼働中のセッションはありません。");
+            if (!canAttach)
+                messages.Add($"再接続の対象版を確認してください ({snapshot.Version})。");
+
+            if (pendingNames.Length > 0)
+            {
+                var found = snapshot.Sessions.FirstOrDefault(row => pendingNames.Contains(row.Name) && row.Running);
+                if (found is not null)
+                {
+                    messages.Add($"稼働を確認しました: {found.Name}");
+                    pendingNames = [];
+                }
+                else
+                {
+                    messages.Add("作成結果不明。対話端末で結果を確認してください。");
+                    if (MessageBox.Show(this, "前回の端末で作成が失敗したことを確認しましたか？\n「はい」で新規作成を再開します。",
+                            "作成結果の確認", MessageBoxButtons.YesNo, MessageBoxIcon.Question,
+                            MessageBoxDefaultButton.Button2) == DialogResult.Yes)
+                        pendingNames = [];
+                }
+            }
+        }
+        else
+            messages.Add($"セッション一覧の取得失敗\n{sessionError}");
+
+        if (projectNames is not null)
+        {
+            projects.Items.AddRange(projectNames);
+            projects.SelectedItem = selectedProject;
+            if (projectNames.Length == 0)
+                messages.Add("検索ルート直下にプロジェクトがありません。");
+        }
+        else
+            messages.Add($"プロジェクト一覧の取得失敗\n{projectError}");
+
+        status.Lines = [.. messages];
+        busy = false;
+        UpdateButtons();
+    }
+
+    private static async Task<(T? Data, string? Error)> Read<T>(Func<Task<T>> query) where T : class
+    {
+        try { return (await query(), null); }
+        catch (Exception error) when (error is Win32Exception or IOException or TimeoutException or JsonException or OperationCanceledException)
+        {
+            return (null, error.Message);
+        }
+    }
+
+    private void AttachSelected()
+    {
+        if (attach.Enabled && sessions.SelectedItem is Session session)
+            Launch(new { action = "attach", name = session.Name });
+    }
+
+    private void CreateSelected()
+    {
+        if (!create.Enabled || projects.SelectedItem is not string project)
+            return;
+
+        var prefix = Regex.Replace(project, "[^a-zA-Z0-9_-]", "-").Trim('-');
+        if (prefix.Length == 0)
+            prefix = "project";
+        prefix = prefix[..Math.Min(prefix.Length, 28)];
+        var names = Enumerable.Range(0, 3).Select(_ => $"{prefix}-{Guid.NewGuid():N}").ToArray();
+        if (Launch(new { action = "create", root = settings.Root, project, names }))
+        {
+            pendingNames = names;
+            status.Text += "\r\n作成後に更新して稼働を確認してください。";
+            UpdateButtons();
+        }
+    }
+
+    private bool Launch(object request)
+    {
+        try
+        {
+            Remote.OpenTerminal(settings, request);
+            status.Text = "Windows Terminal に起動を要求しました。端末で接続結果を確認してください。";
+            return true;
+        }
+        catch (Exception error) when (error is Win32Exception or IOException)
+        {
+            status.Text = "Windows Terminal を起動できません。インストールと実行エイリアスを確認してください。\r\n" + error.Message;
+            return false;
+        }
+    }
+}
