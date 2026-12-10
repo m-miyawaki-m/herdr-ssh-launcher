@@ -411,8 +411,11 @@ internal sealed class LauncherForm : Form
         var prefix = Regex.Replace(project, "[^a-zA-Z0-9_-]", "-").Trim('-');
         if (prefix.Length == 0)
             prefix = "project";
-        prefix = prefix[..Math.Min(prefix.Length, 28)];
-        var names = Enumerable.Range(0, 3).Select(_ => $"{prefix}-{Guid.NewGuid():N}").ToArray();
+        // Herdr puts the name in the Unix socket path. Leave room for the remote home directory.
+        prefix = prefix[..Math.Min(prefix.Length, 12)];
+        var names = Enumerable.Range(0, 3)
+            .Select(_ => $"{prefix}-{Guid.NewGuid().ToString("N")[..20]}")
+            .ToArray();
         if (Launch(current, new { action = "create", root = current.Root, project, names }))
         {
             pendingByHost[current.Host] = names;
