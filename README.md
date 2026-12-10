@@ -1,2 +1,94 @@
-# herdr-ssh-launcher
-Windows GUI launcher for Herdr sessions on a remote WSL2 host
+# herdr SSHランチャー
+
+WindowsからデスクトップPCのWSL2にSSHで接続し、herdrの作業を再開したり、`~/dev` のプロジェクトで新しいセッションを始めたりできます。操作画面はWindowsで開き、herdr本体は接続先のWSL2で動きます。
+
+## 初回の起動
+
+### 1. WindowsからSSH接続を確認する
+
+普段 `ssh desktop-wsl2` を実行している **Windows側のPowerShell** で確認します。
+
+```powershell
+ssh desktop-wsl2
+```
+
+WSLのシェルが開いたら、そこで次を実行します。
+
+```bash
+python3 --version
+herdr --version
+ls -1 ~/dev
+exit
+```
+
+WSLにはPython 3.9以降とherdrが必要です。ランチャーはherdrをSSH先の `PATH` または `~/.local/bin/herdr` から探します。初回接続でホスト鍵の確認が出たら、接続先の指紋と照合して登録してください。
+
+続けてWindows側のPowerShellで、入力なしの認証を確認します。成功時はWSL側のユーザー名が表示されます。
+
+```powershell
+ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes desktop-wsl2 whoami
+```
+
+### 2. PRのコードを取得して起動する
+
+WindowsにGit、Windows Terminal、Windows OpenSSH Client、**.NET 8 SDK** が必要です。 `dotnet --list-sdks` で `8.0.` から始まるSDKが表示されることを確認してください。
+
+PowerShellで、保存したい親フォルダーに移動して実行します。GitHubで認証を求められた場合は、リポジトリにアクセスできるアカウントで認証してください。
+
+```powershell
+git clone --branch review/winforms-launcher https://github.com/m-miyawaki-m/herdr-ssh-launcher.git
+cd herdr-ssh-launcher
+dotnet run --project .\HerdrLauncher.csproj
+```
+
+すでにクローン済みなら、リポジトリのフォルダーで `git fetch origin`、`git switch review/winforms-launcher` の順に実行してから起動します。
+
+## 画面の使い方
+
+| やりたいこと | 操作 |
+| --- | --- |
+| 以前の作業に戻る | 「稼働中」の行を選び、「再接続」を押します。行のダブルクリックでも開けます。別のWindows Terminalに以前のペインが戻ります。 |
+| プロジェクトを開く | 下の選択欄でプロジェクトを選び、「新規作成」を押します。自動生成名でherdrが立ち上がります。最初のペインで `pwd` を実行すると作業場所を確認できます。 |
+| 新しいセッションを一覧で確認する | herdrが開いたらランチャーに戻り、「更新」を押します。 |
+| 作業を続けたまま離れる | herdrの既定のキー設定では `Ctrl+B`、続けて `Q` でデタッチできます。後で「更新」して同じセッションに再接続します。 |
+
+プロジェクトの候補は、SSH先の `~/dev` 直下にあるディレクトリです。ランチャーを閉じた後も、すでに開いた端末とWSL上のセッションは利用できます。
+
+## 2回目以降はEXEから起動する
+
+Windows x64で、リポジトリのフォルダーから一度実行します。
+
+```powershell
+dotnet publish .\HerdrLauncher.csproj -c Release -r win-x64 --self-contained false -o .\publish
+```
+
+生成された `publish\HerdrLauncher.exe` をダブルクリックします。別の場所に置く場合は `publish` フォルダーごと移してください。実行先のWindowsには .NET 8 Desktop Runtimeが必要です。
+
+## 接続先やプロジェクトの場所を変える
+
+既定の `desktop-wsl2` と `~/dev` を使う場合は設定不要です。変更する場合は、Windows側の `%LOCALAPPDATA%\HerdrSshLauncher\settings.json` を作成し、アプリを起動し直します。
+
+```json
+{
+  "host": "desktop-wsl2",
+  "root": "~/dev"
+}
+```
+
+`host` にWindowsのSSH設定で使っている別名を指定します。`root` はWSL側の `~/` から始まるパスか、`/home/ユーザー名/dev` のようなLinuxの絶対パスです。
+
+## うまくいかないとき
+
+| 症状 | 確認すること |
+| --- | --- |
+| 普通のSSHは通るが、GUIの一覧取得は認証に失敗する | 一覧には入力なしの認証が必要です。パスフレーズ付きの鍵を使用している場合はWindowsのssh-agentに登録し、初回手順の `BatchMode=yes` のコマンドを再実行します。 |
+| ホスト鍵エラーが出る | 通常の端末で接続先の指紋を確認します。以前と鍵が変わった場合は、接続先側で変更理由と新しい指紋を確認してください。 |
+| 稼働中の行を選んでも再接続できない | `herdr --version` を確認します。再接続は既存ソケットにだけ接続する経路を上流ソースで確認した安定版 0.6.10、0.7.0、0.8.0、0.9.0、0.9.4、0.9.5 で有効です。 |
+| Windows Terminalが開かない | PowerShellから `wt.exe` が起動できるか確認します。端末が開いてすぐエラーが出る場合は、端末内の出力を確認します。 |
+| 「作成結果不明」と表示される | 端末に表示された名前を確認し、GUIを更新します。稼働が確認できなければ、端末で前回の起動が失敗したことを確認してから再作成します。 |
+
+## 開発・検証
+
+WSLでリモート処理のテストを実行するには、リポジトリ直下で `python3 -m unittest discover -s tests` を実行します。実機では、一覧、再接続、新規ペインの `pwd`、切断後の再接続を確認します。WindowsビルドとLinuxテストはPRのGitHub Actionsで確認できます。対象のWindows PCとWSL2をつないだ一連の動作は実機検証待ちです。
+
+新規名の排他保証は、同じWSLユーザーでランチャーのロックを共有する起動同士に適用されます。手動CLIも含めて同名の新規作成を厳密に制御するには、herdr側の新規限定APIが必要です。 [要件定義書](docs/requirements.md)
