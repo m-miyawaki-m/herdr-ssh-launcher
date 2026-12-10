@@ -14,6 +14,10 @@ CLIENT_VERSIONS = {"herdr 0.6.10", "herdr 0.7.0", "herdr 0.8.0",
                    "herdr 0.9.0", "herdr 0.9.4", "herdr 0.9.5"}
 
 
+# Reviewed session stop targeting and JSON response in this release.
+STOP_VERSIONS = {"herdr 0.9.5"}
+
+
 def herdr_binary():
     binary = shutil.which("herdr")
     if binary is None:
@@ -82,6 +86,46 @@ def create(binary, names):
     raise RuntimeError("生成名が競合しました。もう一度操作してください。")
 
 
+def stop_session(binary, name):
+    if re.fullmatch(r"[a-zA-Z0-9._-]{1,64}", name) is None or name in (".", ".."):
+        raise ValueError("無効なセッション名です。")
+    version = subprocess.check_output([binary, "--version"], text=True).strip()
+    if version not in STOP_VERSIONS:
+        raise RuntimeError(f"停止を確認していないバージョンです: {version}")
+
+    lock_dir = Path.home() / ".cache/herdr-ssh-launcher/stop"
+    lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (lock_dir / name).open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return "busy"
+
+        target = next((row for row in session_list(binary) if row["name"] == name), None)
+        if target is not None and target.get("connection_error"):
+            raise RuntimeError("対象セッションの稼働状態を確認できません。")
+        if target is None or not target["running"]:
+            return "gone"
+        if target.get("default") is not (name == "default"):
+            raise RuntimeError("既定セッションの識別情報が一致しません。")
+
+        # End option parsing so a valid name such as --session is a literal target.
+        result = subprocess.run(
+            [binary, "session", "stop", "--json", "--", name],
+            stdout=subprocess.PIPE, text=True,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(f"herdr の停止コマンドが終了しました ({result.returncode})。{result.stdout.strip()}")
+        response = json.loads(result.stdout)
+        if isinstance(response, dict) and response.get("stopped") is True:
+            session = response.get("session")
+            if (isinstance(session, dict) and session.get("name") == name
+                    and session.get("default") is (name == "default")
+                    and session.get("running") is False and not session.get("connection_error")):
+                return "stopped"
+        raise RuntimeError("herdr の停止結果を確認できません。")
+
+
 def main(request):
     action = request["action"]
     if action == "projects":
@@ -97,7 +141,11 @@ def main(request):
         version = subprocess.check_output([binary, "--version"], text=True).strip()
         print(json.dumps({"sessions": session_list(binary),
                           "canAttach": version in CLIENT_VERSIONS,
+                          "canStop": version in STOP_VERSIONS,
                           "version": version}))
+        return 0
+    if action == "stop":
+        print(json.dumps({"outcome": stop_session(binary, request["name"])}))
         return 0
     if action == "attach":
         version = subprocess.check_output([binary, "--version"], text=True).strip()
