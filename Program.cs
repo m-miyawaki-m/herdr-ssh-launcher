@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.IO.Compression;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -39,10 +40,14 @@ internal static class Remote
 
     private static string Command(object request)
     {
-        var script = Convert.ToBase64String(Encoding.UTF8.GetBytes(Script));
+        // The script is also embedded in Windows Terminal's encoded PowerShell command.
+        using var compressed = new MemoryStream();
+        using (var gzip = new GZipStream(compressed, CompressionLevel.Optimal, leaveOpen: true))
+            gzip.Write(Encoding.UTF8.GetBytes(Script));
+        var script = Convert.ToBase64String(compressed.ToArray());
         var data = Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(request, Json));
         // Avoid embedded double quotes in the native argument passed by Windows PowerShell.
-        const string decoder = "exec(__import__(bytes([98,97,115,101,54,52]).decode()).b64decode(__import__(bytes([115,121,115]).decode()).argv.pop(1)))";
+        const string decoder = "exec(__import__(bytes([103,122,105,112]).decode()).decompress(__import__(bytes([98,97,115,101,54,52]).decode()).b64decode(__import__(bytes([115,121,115]).decode()).argv.pop(1))))";
         return $"python3 -c '{decoder}' {script} {data}";
     }
 
@@ -134,14 +139,16 @@ internal static class Remote
     }
 }
 
-internal sealed record Session(string Name, bool Running, string? ConnectionError)
+internal sealed record Session(string Name, bool Running, string? ConnectionError, bool Default = false)
 {
+    internal bool CanDelete => !Running && ConnectionError is null && !Default && Name != "default";
+
     public override string ToString() =>
         $"{Name}  [{(Running ? "稼働中" : ConnectionError is null ? "停止済み" : "判定不能")}]";
 }
 
-internal sealed record Snapshot(Session[] Sessions, bool CanAttach, bool CanStop, string Version);
-internal sealed record StopResult(string Outcome);
+internal sealed record Snapshot(Session[] Sessions, bool CanAttach, bool CanStop, string Version, bool CanDelete = false);
+internal sealed record SessionOperationResult(string Outcome);
 
 internal sealed record ConnectionLists(
     Func<Settings, CancellationToken, Task<Snapshot>> Sessions,
@@ -156,6 +163,8 @@ internal sealed class LauncherForm : Form
     private readonly ConnectionLists lists;
     private Settings? settings;
     private readonly Settings? initialDraft;
+    private readonly Func<Settings, Session, bool> confirmDelete;
+    private readonly Func<Settings, string, CancellationToken, Task<SessionOperationResult>> deleteSession;
     private CancellationTokenSource? activeRefresh;
     private readonly CancellationTokenSource closing = new();
     private readonly ListBox sessions = new() { Dock = DockStyle.Fill };
@@ -164,20 +173,27 @@ internal sealed class LauncherForm : Form
     private readonly Button refresh = new() { Text = "更新", AutoSize = true };
     private readonly Button attach = new() { Text = "再接続", AutoSize = true, Enabled = false };
     private readonly Button stop = new() { Text = "セッションを閉じる", AutoSize = true, Enabled = false };
+    private readonly Button delete = new() { Text = "セッションを削除", AutoSize = true, Enabled = false };
     private readonly Button create = new() { Text = "新規作成", AutoSize = true, Enabled = false };
     private readonly TextBox status = new() { Dock = DockStyle.Fill, ReadOnly = true, Multiline = true, ScrollBars = ScrollBars.Vertical };
     private bool busy;
     private bool canAttach;
     private bool canStop;
+    private bool canDelete;
     private readonly Dictionary<string, string[]> pendingByHost = new(StringComparer.OrdinalIgnoreCase);
 
     private string[] PendingNames =>
         settings is not null && pendingByHost.TryGetValue(settings.Host, out var names) ? names : [];
 
-    internal LauncherForm(string settingsFile, ConnectionLists lists)
+    internal LauncherForm(string settingsFile, ConnectionLists lists,
+        Func<Settings, Session, bool>? confirmDelete = null,
+        Func<Settings, string, CancellationToken, Task<SessionOperationResult>>? deleteSession = null)
     {
         this.settingsFile = settingsFile;
         this.lists = lists;
+        this.confirmDelete = confirmDelete ?? ConfirmDelete;
+        this.deleteSession = deleteSession ?? ((current, name, token) =>
+            Remote.Query<SessionOperationResult>(current, new { action = "delete", name }, token));
         var saved = Settings.Load(settingsFile);
         initialDraft = saved;
         settings = saved?.ValidationError is null ? saved : null;
@@ -197,7 +213,7 @@ internal sealed class LauncherForm : Form
         AddWide(layout, new Label { Text = "セッション", AutoSize = true }, 0);
         AddWide(layout, sessions, 1);
         var buttons = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill };
-        buttons.Controls.AddRange([refresh, attach, stop, options]);
+        buttons.Controls.AddRange([refresh, attach, stop, delete, options]);
         AddWide(layout, buttons, 2);
         projects.AccessibleName = "プロジェクト";
         layout.Controls.Add(projects, 0, 3);
@@ -220,6 +236,7 @@ internal sealed class LauncherForm : Form
         attach.Click += (_, _) => AttachSelected();
         sessions.DoubleClick += (_, _) => AttachSelected();
         stop.Click += async (_, _) => await StopSelected();
+        delete.Click += async (_, _) => await DeleteSelected();
         create.Click += (_, _) => CreateSelected();
         FormClosed += (_, _) => closing.Cancel();
     }
@@ -244,6 +261,7 @@ internal sealed class LauncherForm : Form
         refresh.Enabled = ready;
         attach.Enabled = ready && canAttach && sessions.SelectedItem is Session { Running: true };
         stop.Enabled = ready && canStop && sessions.SelectedItem is Session { Running: true };
+        delete.Enabled = ready && canDelete && sessions.SelectedItem is Session { CanDelete: true };
         create.Enabled = ready && projects.SelectedItem is string && PendingNames.Length == 0;
     }
 
@@ -263,7 +281,7 @@ internal sealed class LauncherForm : Form
         if (saved is not null)
         {
             settings = saved;
-            canAttach = canStop = false;
+            canAttach = canStop = canDelete = false;
             sessions.Items.Clear();
             projects.Items.Clear();
             UpdateTitle();
@@ -277,7 +295,7 @@ internal sealed class LauncherForm : Form
             await RefreshLists();
     }
 
-    private async Task RefreshLists(string? stopMessage = null)
+    private async Task RefreshLists(string? operationMessage = null)
     {
         if (busy || settings is not { } current)
             return;
@@ -289,7 +307,7 @@ internal sealed class LauncherForm : Form
         var selectedProject = projects.SelectedItem as string;
         sessions.Items.Clear();
         projects.Items.Clear();
-        status.Text = stopMessage is null ? "一覧を取得中…" : $"{stopMessage}\n一覧を取得中…";
+        status.Text = operationMessage is null ? "一覧を取得中…" : $"{operationMessage}\n一覧を取得中…";
         var sessionQuery = Read(() => lists.Sessions(current, request.Token));
         var projectQuery = Read(() => lists.Projects(current, request.Token));
         var (snapshot, sessionError) = await sessionQuery;
@@ -301,9 +319,10 @@ internal sealed class LauncherForm : Form
         UpdateButtons();
 
         var messages = new List<string>();
-        if (stopMessage is not null)
-            messages.Add(stopMessage);
+        if (operationMessage is not null)
+            messages.Add(operationMessage);
         canStop = snapshot?.CanStop == true;
+        canDelete = snapshot?.CanDelete == true;
         canAttach = snapshot?.CanAttach == true;
         if (snapshot is not null)
         {
@@ -381,7 +400,7 @@ internal sealed class LauncherForm : Form
 
         status.Text = $"「{target.Name}」を停止中…";
         // The CLI can spend up to 15 seconds waiting for the server to stop.
-        var (result, error) = await Read(() => Remote.Query<StopResult>(current,
+        var (result, error) = await Read(() => Remote.Query<SessionOperationResult>(current,
             new { action = "stop", name = target.Name }, closing.Token, timeoutSeconds: 30));
         if (closing.IsCancellationRequested)
             return;
@@ -392,6 +411,45 @@ internal sealed class LauncherForm : Form
             "gone" => $"「{target.Name}」はすでに停止したか、一覧から消失しました。",
             "busy" => $"「{target.Name}」は別の停止操作の処理中です。時間をおいて更新してください。",
             _ => $"「{target.Name}」の停止結果は不明です。再操作の前に一覧を確認してください。\n{error}"
+        };
+        busy = false;
+        await RefreshLists(message);
+    }
+
+    private bool ConfirmDelete(Settings current, Session target) =>
+        MessageBox.Show(this,
+            $"接続先「{current.Host}」のセッション「{target.Name}」を削除しますか？\n"
+            + "herdr の保存状態を削除します。プロジェクトのファイルは残ります。",
+            "セッションを削除", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+            MessageBoxDefaultButton.Button2) == DialogResult.Yes;
+
+    private async Task DeleteSelected()
+    {
+        if (!delete.Enabled || settings is not { } current || sessions.SelectedItem is not Session { CanDelete: true } target)
+            return;
+
+        busy = true;
+        UpdateButtons();
+        if (!confirmDelete(current, target))
+        {
+            busy = false;
+            UpdateButtons();
+            return;
+        }
+
+        status.Text = $"「{target.Name}」を削除中…";
+        var (result, error) = await Read(() => deleteSession(current, target.Name, closing.Token));
+        if (closing.IsCancellationRequested)
+            return;
+
+        var message = result?.Outcome switch
+        {
+            "deleted" => $"「{target.Name}」を削除しました。",
+            "gone" => $"「{target.Name}」はすでに一覧から消失しています。",
+            "running" => $"「{target.Name}」は稼働中になったため削除しませんでした。",
+            "unknown" => $"「{target.Name}」の状態を確認できないため削除しませんでした。",
+            "busy" => $"「{target.Name}」は別の操作の処理中です。",
+            _ => $"「{target.Name}」の削除結果は不明です。再操作の前に一覧を確認してください。\n{error}"
         };
         busy = false;
         await RefreshLists(message);
