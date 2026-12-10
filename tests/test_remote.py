@@ -87,6 +87,50 @@ class LauncherTests(unittest.TestCase):
             self.assertEqual(remote.create("herdr", ["project-used", "project-fresh"]), 0)
         call.assert_called_once_with(["herdr", "--session", "project-fresh"])
 
+    @patch.object(remote.subprocess, "check_output", return_value="herdr 0.9.5")
+    @patch.object(remote, "session_list")
+    @patch.object(remote.subprocess, "run")
+    def test_delete_checks_target_and_cli_result(self, run, listing, version):
+        target = {"name": "--session", "default": False, "running": False}
+        with tempfile.TemporaryDirectory() as home, patch.object(Path, "home", return_value=Path(home)):
+            with self.assertRaises(ValueError):
+                remote.delete_session("herdr", "default")
+            for rows, outcome in (
+                ([], "gone"),
+                ([dict(target, running=True)], "running"),
+                ([dict(target, connection_error="access denied")], "unknown"),
+                ([dict(target, default=True)], "unknown"),
+            ):
+                listing.return_value = rows
+                self.assertEqual(remote.delete_session("herdr", "--session"), outcome)
+            run.assert_not_called()
+
+            listing.side_effect = [[target], []]
+            run.return_value.returncode = 0
+            run.return_value.stdout = json.dumps({"deleted": True, "session": target})
+            self.assertEqual(remote.delete_session("herdr", "--session"), "deleted")
+            run.assert_called_once_with(["herdr", "session", "delete", "--json", "--", "--session"],
+                                        stdout=remote.subprocess.PIPE, text=True)
+
+    @patch.object(remote.subprocess, "check_output", return_value="herdr 0.9.5")
+    @patch.object(remote, "session_list")
+    @patch.object(remote.subprocess, "run")
+    def test_delete_rejects_unverified_deletion(self, run, listing, version):
+        target = {"name": "work", "default": False, "running": False}
+        listing.return_value = [target]
+        with tempfile.TemporaryDirectory() as home, patch.object(Path, "home", return_value=Path(home)):
+            run.return_value.returncode = 1
+            run.return_value.stdout = '{"error":{"code":"session_delete_failed"}}'
+            with self.assertRaisesRegex(RuntimeError, "session_delete_failed"):
+                remote.delete_session("herdr", "work")
+            run.return_value.returncode = 0
+            run.return_value.stdout = json.dumps({"deleted": True, "session": dict(target, name="other")})
+            with self.assertRaisesRegex(RuntimeError, "削除結果"):
+                remote.delete_session("herdr", "work")
+            run.return_value.stdout = json.dumps({"deleted": True, "session": target})
+            with self.assertRaisesRegex(RuntimeError, "一覧"):
+                remote.delete_session("herdr", "work")
+
     def test_project_path_and_symlink_escape(self):
         previous = Path.cwd()
         with tempfile.TemporaryDirectory() as base:
