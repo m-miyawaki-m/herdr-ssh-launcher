@@ -1,15 +1,15 @@
 # herdr SSHランチャー
 
-WindowsからデスクトップPCのWSL2にSSHで接続し、herdrの作業を再開したり、`~/dev` のプロジェクトで新しいセッションを始めたりできます。操作画面はWindowsで開き、herdr本体は接続先のWSL2で動きます。
+WindowsからデスクトップPCのWSL2にSSHで接続し、herdrの作業を再開したり、設定した検索ルートのプロジェクトで新しいセッションを始めたりできます。操作画面はWindowsで開き、herdr本体は接続先のWSL2で動きます。
 
 ## 初回の起動
 
 ### 1. WindowsからSSH接続を確認する
 
-普段 `ssh desktop-wsl2` を実行している **Windows側のPowerShell** で確認します。
+**Windows側のPowerShell** で確認します。ここではダミーの SSH 別名 `example-wsl` と検索ルート `~/example-projects` を使います。自分の環境の値に置き換えてください。
 
 ```powershell
-ssh desktop-wsl2
+ssh example-wsl
 ```
 
 WSLのシェルが開いたら、そこで次を実行します。
@@ -17,7 +17,7 @@ WSLのシェルが開いたら、そこで次を実行します。
 ```bash
 python3 --version
 herdr --version
-ls -1 ~/dev
+ls -1 ~/example-projects
 exit
 ```
 
@@ -26,7 +26,7 @@ WSLにはPython 3.9以降とherdrが必要です。ランチャーはherdrをSSH
 続けてWindows側のPowerShellで、入力なしの認証を確認します。成功時はWSL側のユーザー名が表示されます。
 
 ```powershell
-ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes desktop-wsl2 whoami
+ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes example-wsl whoami
 ```
 
 ### 2. Windowsに .NET 8 SDK を入れる
@@ -65,7 +65,7 @@ SDK導入後の初回実行では「.NET 8.0 へようこそ!」と表示され�
 | 新しいセッションを一覧で確認する | herdrが開いたらランチャーに戻り、「更新」を押します。 |
 | 作業を続けたまま離れる | herdrの既定のキー設定では `Ctrl+B`、続けて `Q` でデタッチできます。後で「更新」して同じセッションに再接続します。 |
 
-プロジェクトの候補は、SSH先の `~/dev` 直下にあるディレクトリです。ランチャーを閉じた後も、すでに開いた端末とWSL上のセッションは利用できます。
+プロジェクトの候補は、SSH先で設定した検索ルートの直下にあるディレクトリです。ランチャーを閉じた後も、すでに開いた端末とWSL上のセッションは利用できます。
 
 ## 2回目以降はEXEから起動する
 
@@ -77,18 +77,22 @@ dotnet publish .\HerdrLauncher.csproj -c Release -r win-x64 --self-contained fal
 
 生成された `publish\HerdrLauncher.exe` をダブルクリックします。別の場所に置く場合は `publish` フォルダーごと移してください。実行先のWindowsには .NET 8 Desktop Runtimeが必要です。
 
-## 接続先やプロジェクトの場所を変える
+## 接続先と検索ルートの設定
 
-既定の `desktop-wsl2` と `~/dev` を使う場合は設定不要です。変更する場合は、Windows側の `%LOCALAPPDATA%\HerdrSshLauncher\settings.json` を作成し、アプリを起動し直します。
+初回起動時に「接続オプション」が開きます。Windows OpenSSH の設定にある `Host` 別名と、WSL の検索ルートを入力します。検索ルートには `~/example-projects` や `/home/example-user/example-projects` のように WSL のパスを指定します。値は利用する環境に合わせてください。
+
+「接続テスト」を押すと、入力中の設定でセッション一覧とプロジェクト一覧の取得を試します。失敗した場合は入力や SSH 設定を確認して再試行できます。「保存」を押すと設定が適用され、一覧を取得します。「キャンセル」すると編集中の変更は破棄されます。初回は、接続テストまたは保存を行うまでランチャーからの SSH 通信は発生しません。
+
+接続先を切り替える場合は「オプション」から編集・保存します。保存するとウィンドウの接続先表示と一覧が切り替わります。設定は Windows ユーザーごとの `%LOCALAPPDATA%\HerdrSshLauncher\settings.json` に保存されます。既に両方の設定を保存している場合はそのまま引き継がれます。以前の既定値で起動していた場合は、初回に設定してください。
+
+設定ファイルの例は以下のとおりです。
 
 ```json
 {
-  "host": "desktop-wsl2",
-  "root": "~/dev"
+  "host": "example-wsl",
+  "root": "~/example-projects"
 }
 ```
-
-`host` にWindowsのSSH設定で使っている別名を指定します。`root` はWSL側の `~/` から始まるパスか、`/home/ユーザー名/dev` のようなLinuxの絶対パスです。
 
 ## うまくいかないとき
 
@@ -103,6 +107,6 @@ dotnet publish .\HerdrLauncher.csproj -c Release -r win-x64 --self-contained fal
 
 ## 開発・検証
 
-WSLでリモート処理のテストを実行するには、リポジトリ直下で `python3 -m unittest discover -s tests` を実行します。実機では、一覧、再接続、新規ペインの `pwd`、切断後の再接続を確認します。WindowsビルドとLinuxテストはPRのGitHub Actionsで確認できます。対象のWindows PCとWSL2をつないだ一連の動作は実機検証待ちです。
+WSLでリモート処理のテストを実行するには、リポジトリ直下で `python3 -m unittest discover -s tests` を実行します。実機では、一覧、再接続、新規ペインの `pwd`、切断後の再接続を確認します。Windows ビルド、接続オプションのテスト、Linux テストは PR の GitHub Actions で確認できます。接続オプションのテストは Windows で `dotnet run --project tests/ConnectionOptionsChecks.csproj` を実行します。対象のWindows PCとWSL2をつないだ一連の動作は実機検証待ちです。
 
 新規名の排他保証は、同じWSLユーザーでランチャーのロックを共有する起動同士に適用されます。手動CLIも含めて同名の新規作成を厳密に制御するには、herdr側の新規限定APIが必要です。 [要件定義書](docs/requirements.md)

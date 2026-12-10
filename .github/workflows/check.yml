@@ -12,6 +12,7 @@ jobs:
         with:
           dotnet-version: '8.0.x'
       - run: dotnet build HerdrLauncher.csproj --configuration Release
+      - run: dotnet run --project tests/ConnectionOptionsChecks.csproj --configuration Release
 
   remote-tests:
     runs-on: ubuntu-latest

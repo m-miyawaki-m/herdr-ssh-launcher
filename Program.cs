@@ -14,33 +14,12 @@ internal static class Program
         ApplicationConfiguration.Initialize();
         try
         {
-            Application.Run(new LauncherForm(Settings.Load()));
+            Application.Run(new LauncherForm(Settings.LocalFile, ConnectionLists.Ssh));
         }
         catch (Exception error) when (error is IOException or JsonException or ArgumentException or UnauthorizedAccessException)
         {
             MessageBox.Show(error.Message, "設定を読み込めません", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
-    }
-}
-
-internal sealed record Settings(string Host = "desktop-wsl2", string Root = "~/dev")
-{
-    internal static Settings Load()
-    {
-        var file = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "HerdrSshLauncher", "settings.json");
-        var settings = new Settings();
-        if (File.Exists(file))
-        {
-            settings = JsonSerializer.Deserialize<Settings>(File.ReadAllText(file), Remote.Json)
-                ?? throw new ArgumentException("設定ファイルに Host と Root を指定してください。");
-        }
-
-        if (string.IsNullOrEmpty(settings.Host) || !Regex.IsMatch(settings.Host, @"\A[A-Za-z0-9][A-Za-z0-9._-]*\z"))
-            throw new ArgumentException("Host には SSH 設定のホスト別名を指定してください。");
-        if (string.IsNullOrEmpty(settings.Root))
-            throw new ArgumentException("Root には WSL の検索ルートを指定してください。");
-        return settings;
     }
 }
 
@@ -109,6 +88,20 @@ internal static class Remote
         }
     }
 
+    internal static async Task<Snapshot> Sessions(Settings settings, CancellationToken token)
+    {
+        var data = await Query<Snapshot>(settings, new { action = "sessions" }, token);
+        if (data.Sessions is null || data.Version is null || data.Sessions.Any(row => row?.Name is null))
+            throw new JsonException("セッション一覧の形式が不正です。");
+        return data;
+    }
+
+    internal static Task<string[]> Projects(Settings settings, CancellationToken token) =>
+        Query<string[]>(settings, new { action = "projects", root = settings.Root }, token);
+
+    internal static bool IsQueryError(Exception error) =>
+        error is Win32Exception or IOException or TimeoutException or JsonException or OperationCanceledException;
+
     private static string Explain(string stderr, int exitCode)
     {
         if (stderr.Contains("REMOTE HOST IDENTIFICATION HAS CHANGED", StringComparison.OrdinalIgnoreCase))
@@ -150,12 +143,24 @@ internal sealed record Session(string Name, bool Running, string? ConnectionErro
 internal sealed record Snapshot(Session[] Sessions, bool CanAttach, bool CanStop, string Version);
 internal sealed record StopResult(string Outcome);
 
+internal sealed record ConnectionLists(
+    Func<Settings, CancellationToken, Task<Snapshot>> Sessions,
+    Func<Settings, CancellationToken, Task<string[]>> Projects)
+{
+    internal static readonly ConnectionLists Ssh = new(Remote.Sessions, Remote.Projects);
+}
+
 internal sealed class LauncherForm : Form
 {
-    private readonly Settings settings;
+    private readonly string settingsFile;
+    private readonly ConnectionLists lists;
+    private Settings? settings;
+    private readonly Settings? initialDraft;
+    private CancellationTokenSource? activeRefresh;
     private readonly CancellationTokenSource closing = new();
     private readonly ListBox sessions = new() { Dock = DockStyle.Fill };
     private readonly ComboBox projects = new() { Dock = DockStyle.Fill, DropDownStyle = ComboBoxStyle.DropDownList };
+    private readonly Button options = new() { Text = "オプション", AutoSize = true };
     private readonly Button refresh = new() { Text = "更新", AutoSize = true };
     private readonly Button attach = new() { Text = "再接続", AutoSize = true, Enabled = false };
     private readonly Button stop = new() { Text = "セッションを閉じる", AutoSize = true, Enabled = false };
@@ -164,12 +169,19 @@ internal sealed class LauncherForm : Form
     private bool busy;
     private bool canAttach;
     private bool canStop;
-    private string[] pendingNames = [];
+    private readonly Dictionary<string, string[]> pendingByHost = new(StringComparer.OrdinalIgnoreCase);
 
-    internal LauncherForm(Settings settings)
+    private string[] PendingNames =>
+        settings is not null && pendingByHost.TryGetValue(settings.Host, out var names) ? names : [];
+
+    internal LauncherForm(string settingsFile, ConnectionLists lists)
     {
-        this.settings = settings;
-        Text = $"herdr SSHランチャー — {settings.Host}";
+        this.settingsFile = settingsFile;
+        this.lists = lists;
+        var saved = Settings.Load(settingsFile);
+        initialDraft = saved;
+        settings = saved?.ValidationError is null ? saved : null;
+        UpdateTitle();
         ClientSize = new Size(620, 450);
         MinimumSize = new Size(460, 340);
         AutoScaleMode = AutoScaleMode.Dpi;
@@ -185,7 +197,7 @@ internal sealed class LauncherForm : Form
         AddWide(layout, new Label { Text = "セッション", AutoSize = true }, 0);
         AddWide(layout, sessions, 1);
         var buttons = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill };
-        buttons.Controls.AddRange([refresh, attach, stop]);
+        buttons.Controls.AddRange([refresh, attach, stop, options]);
         AddWide(layout, buttons, 2);
         projects.AccessibleName = "プロジェクト";
         layout.Controls.Add(projects, 0, 3);
@@ -193,7 +205,15 @@ internal sealed class LauncherForm : Form
         AddWide(layout, status, 4);
         Controls.Add(layout);
 
-        Shown += async (_, _) => await RefreshLists();
+        UpdateButtons();
+        Shown += async (_, _) =>
+        {
+            if (settings is null)
+                await EditSettings();
+            else
+                await RefreshLists();
+        };
+        options.Click += async (_, _) => await EditSettings();
         refresh.Click += async (_, _) => await RefreshLists();
         sessions.SelectedIndexChanged += (_, _) => UpdateButtons();
         projects.SelectedIndexChanged += (_, _) => UpdateButtons();
@@ -210,18 +230,59 @@ internal sealed class LauncherForm : Form
         panel.SetColumnSpan(control, 2);
     }
 
+    private void UpdateTitle()
+    {
+        Text = settings is { } current
+            ? $"herdr SSHランチャー — {current.Host} · {current.Root}"
+            : "herdr SSHランチャー — 接続先未設定";
+    }
+
     private void UpdateButtons()
     {
-        refresh.Enabled = !busy;
-        attach.Enabled = !busy && canAttach && sessions.SelectedItem is Session { Running: true };
-        stop.Enabled = !busy && canStop && sessions.SelectedItem is Session { Running: true };
-        create.Enabled = !busy && projects.SelectedItem is string && pendingNames.Length == 0;
+        var ready = !busy && settings is not null;
+        options.Enabled = !busy || activeRefresh is not null;
+        refresh.Enabled = ready;
+        attach.Enabled = ready && canAttach && sessions.SelectedItem is Session { Running: true };
+        stop.Enabled = ready && canStop && sessions.SelectedItem is Session { Running: true };
+        create.Enabled = ready && projects.SelectedItem is string && PendingNames.Length == 0;
+    }
+
+    private async Task EditSettings()
+    {
+        if (!options.Enabled)
+            return;
+
+        var interrupted = activeRefresh;
+        activeRefresh = null;
+        interrupted?.Cancel();
+        busy = true;
+        UpdateButtons();
+
+        using var dialog = new OptionsForm(settings ?? initialDraft, settingsFile, lists);
+        var saved = dialog.ShowDialog(this) == DialogResult.OK ? dialog.Saved : null;
+        if (saved is not null)
+        {
+            settings = saved;
+            canAttach = canStop = false;
+            sessions.Items.Clear();
+            projects.Items.Clear();
+            UpdateTitle();
+        }
+
+        busy = false;
+        if (settings is null)
+            status.Text = "オプションから接続先と検索ルートを設定してください。";
+        UpdateButtons();
+        if (saved is not null || interrupted is not null)
+            await RefreshLists();
     }
 
     private async Task RefreshLists(string? stopMessage = null)
     {
-        if (busy)
+        if (busy || settings is not { } current)
             return;
+        using var request = CancellationTokenSource.CreateLinkedTokenSource(closing.Token);
+        activeRefresh = request;
         busy = true;
         UpdateButtons();
         var selectedSession = (sessions.SelectedItem as Session)?.Name;
@@ -229,18 +290,15 @@ internal sealed class LauncherForm : Form
         sessions.Items.Clear();
         projects.Items.Clear();
         status.Text = stopMessage is null ? "一覧を取得中…" : $"{stopMessage}\n一覧を取得中…";
-        var sessionQuery = Read(async () =>
-        {
-            var data = await Remote.Query<Snapshot>(settings, new { action = "sessions" }, closing.Token);
-            if (data.Sessions is null || data.Version is null || data.Sessions.Any(row => row?.Name is null))
-                throw new JsonException("セッション一覧の形式が不正です。");
-            return data;
-        });
-        var projectQuery = Read(() => Remote.Query<string[]>(settings, new { action = "projects", root = settings.Root }, closing.Token));
+        var sessionQuery = Read(() => lists.Sessions(current, request.Token));
+        var projectQuery = Read(() => lists.Projects(current, request.Token));
         var (snapshot, sessionError) = await sessionQuery;
         var (projectNames, projectError) = await projectQuery;
-        if (closing.IsCancellationRequested)
+        if (closing.IsCancellationRequested || !ReferenceEquals(activeRefresh, request))
             return;
+
+        activeRefresh = null;
+        UpdateButtons();
 
         var messages = new List<string>();
         if (stopMessage is not null)
@@ -258,13 +316,14 @@ internal sealed class LauncherForm : Form
             if (!canStop)
                 messages.Add($"セッション停止の対象版を確認してください ({snapshot.Version})。");
 
+            var pendingNames = PendingNames;
             if (pendingNames.Length > 0)
             {
                 var found = snapshot.Sessions.FirstOrDefault(row => pendingNames.Contains(row.Name) && row.Running);
                 if (found is not null)
                 {
                     messages.Add($"稼働を確認しました: {found.Name}");
-                    pendingNames = [];
+                    pendingByHost.Remove(current.Host);
                 }
                 else
                 {
@@ -272,7 +331,7 @@ internal sealed class LauncherForm : Form
                     if (MessageBox.Show(this, "前回の端末で作成が失敗したことを確認しましたか？\n「はい」で新規作成を再開します。",
                             "作成結果の確認", MessageBoxButtons.YesNo, MessageBoxIcon.Question,
                             MessageBoxDefaultButton.Button2) == DialogResult.Yes)
-                        pendingNames = [];
+                        pendingByHost.Remove(current.Host);
                 }
             }
         }
@@ -297,7 +356,7 @@ internal sealed class LauncherForm : Form
     private static async Task<(T? Data, string? Error)> Read<T>(Func<Task<T>> query) where T : class
     {
         try { return (await query(), null); }
-        catch (Exception error) when (error is Win32Exception or IOException or TimeoutException or JsonException or OperationCanceledException)
+        catch (Exception error) when (Remote.IsQueryError(error))
         {
             return (null, error.Message);
         }
@@ -305,7 +364,7 @@ internal sealed class LauncherForm : Form
 
     private async Task StopSelected()
     {
-        if (!stop.Enabled || sessions.SelectedItem is not Session { Running: true } target)
+        if (!stop.Enabled || settings is not { } current || sessions.SelectedItem is not Session { Running: true } target)
             return;
 
         busy = true;
@@ -322,7 +381,7 @@ internal sealed class LauncherForm : Form
 
         status.Text = $"「{target.Name}」を停止中…";
         // The CLI can spend up to 15 seconds waiting for the server to stop.
-        var (result, error) = await Read(() => Remote.Query<StopResult>(settings,
+        var (result, error) = await Read(() => Remote.Query<StopResult>(current,
             new { action = "stop", name = target.Name }, closing.Token, timeoutSeconds: 30));
         if (closing.IsCancellationRequested)
             return;
@@ -340,13 +399,13 @@ internal sealed class LauncherForm : Form
 
     private void AttachSelected()
     {
-        if (attach.Enabled && sessions.SelectedItem is Session session)
-            Launch(new { action = "attach", name = session.Name });
+        if (attach.Enabled && settings is { } current && sessions.SelectedItem is Session session)
+            Launch(current, new { action = "attach", name = session.Name });
     }
 
     private void CreateSelected()
     {
-        if (!create.Enabled || projects.SelectedItem is not string project)
+        if (!create.Enabled || settings is not { } current || projects.SelectedItem is not string project)
             return;
 
         var prefix = Regex.Replace(project, "[^a-zA-Z0-9_-]", "-").Trim('-');
@@ -354,19 +413,19 @@ internal sealed class LauncherForm : Form
             prefix = "project";
         prefix = prefix[..Math.Min(prefix.Length, 28)];
         var names = Enumerable.Range(0, 3).Select(_ => $"{prefix}-{Guid.NewGuid():N}").ToArray();
-        if (Launch(new { action = "create", root = settings.Root, project, names }))
+        if (Launch(current, new { action = "create", root = current.Root, project, names }))
         {
-            pendingNames = names;
+            pendingByHost[current.Host] = names;
             status.Text += "\r\n作成後に更新して稼働を確認してください。";
             UpdateButtons();
         }
     }
 
-    private bool Launch(object request)
+    private bool Launch(Settings current, object request)
     {
         try
         {
-            Remote.OpenTerminal(settings, request);
+            Remote.OpenTerminal(current, request);
             status.Text = "Windows Terminal に起動を要求しました。端末で接続結果を確認してください。";
             return true;
         }
