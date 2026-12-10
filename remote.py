@@ -16,6 +16,7 @@ CLIENT_VERSIONS = {"herdr 0.6.10", "herdr 0.7.0", "herdr 0.8.0",
 
 # Reviewed session stop targeting and JSON response in this release.
 STOP_VERSIONS = {"herdr 0.9.5"}
+DELETE_VERSIONS = {"herdr 0.9.5"}
 
 
 def herdr_binary():
@@ -126,6 +127,47 @@ def stop_session(binary, name):
         raise RuntimeError("herdr の停止結果を確認できません。")
 
 
+def delete_session(binary, name):
+    if re.fullmatch(r"[a-zA-Z0-9._-]{1,64}", name) is None or name in (".", "..", "default"):
+        raise ValueError("削除できないセッション名です。")
+    version = subprocess.check_output([binary, "--version"], text=True).strip()
+    if version not in DELETE_VERSIONS:
+        raise RuntimeError(f"削除を確認していないバージョンです: {version}")
+
+    # Serialize destructive operations with the existing stop operation.
+    lock_dir = Path.home() / ".cache/herdr-ssh-launcher/stop"
+    lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (lock_dir / name).open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return "busy"
+
+        target = next((row for row in session_list(binary) if row["name"] == name), None)
+        if target is None:
+            return "gone"
+        if target.get("default") is not False or target.get("connection_error") is not None:
+            return "unknown"
+        if target["running"]:
+            return "running"
+
+        result = subprocess.run(
+            [binary, "session", "delete", "--json", "--", name],
+            stdout=subprocess.PIPE, text=True,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(f"herdr の削除コマンドが終了しました ({result.returncode})。{result.stdout.strip()}")
+        response = json.loads(result.stdout)
+        session = response.get("session") if isinstance(response, dict) else None
+        if (not isinstance(session, dict) or response.get("deleted") is not True
+                or session.get("name") != name or session.get("default") is not False
+                or session.get("running") is not False or session.get("connection_error") is not None):
+            raise RuntimeError("herdr の削除結果を確認できません。")
+        if any(row["name"] == name for row in session_list(binary)):
+            raise RuntimeError("対象が引き続き一覧に表示されています。")
+        return "deleted"
+
+
 def main(request):
     action = request["action"]
     if action == "projects":
@@ -142,10 +184,14 @@ def main(request):
         print(json.dumps({"sessions": session_list(binary),
                           "canAttach": version in CLIENT_VERSIONS,
                           "canStop": version in STOP_VERSIONS,
+                          "canDelete": version in DELETE_VERSIONS,
                           "version": version}))
         return 0
     if action == "stop":
         print(json.dumps({"outcome": stop_session(binary, request["name"])}))
+        return 0
+    if action == "delete":
+        print(json.dumps({"outcome": delete_session(binary, request["name"])}))
         return 0
     if action == "attach":
         version = subprocess.check_output([binary, "--version"], text=True).strip()
