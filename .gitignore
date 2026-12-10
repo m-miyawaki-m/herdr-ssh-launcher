@@ -1,6 +1,8 @@
 # .NET build and publish output
 /bin/
 /obj/
+/tests/bin/
+/tests/obj/
 /publish/
 
 # Python test cache

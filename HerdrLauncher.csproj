@@ -7,6 +7,7 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Remove="tests/**/*.cs" />
     <EmbeddedResource Include="remote.py" LogicalName="HerdrLauncher.remote.py" />
   </ItemGroup>
 </Project>
