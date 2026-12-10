@@ -12,6 +12,11 @@ internal static class ConnectionOptionsChecks
         var lateSessions = new TaskCompletionSource<Snapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
         var lateProjects = new TaskCompletionSource<string[]>(TaskCreationOptions.RunContinuationsAsynchronously);
         var delay = false;
+        Session[]? deletionRows = null;
+        var confirmations = 0;
+        var deletionRequests = 0;
+        var acceptDeletion = false;
+        var disconnect = false;
         var original = new Settings("example-wsl-a", "~/example-a");
         var next = new Settings("example-wsl-b", "/home/example-user/example-b");
         CancellationToken abandoned = default;
@@ -26,7 +31,9 @@ internal static class ConnectionOptionsChecks
                     abandoned = token;
                     return lateSessions.Task;
                 }
-                return Task.FromResult(SnapshotFor(settings.Host));
+                return Task.FromResult(deletionRows is not null && settings == next
+                    ? new Snapshot(deletionRows, true, true, "herdr 0.9.5", CanDelete: true)
+                    : SnapshotFor(settings.Host));
             },
             (settings, _) =>
             {
@@ -35,7 +42,22 @@ internal static class ConnectionOptionsChecks
                     ? lateProjects.Task : Task.FromResult(new[] { settings.Root });
             });
 
-        using var launcher = new LauncherForm(file, lists);
+        using var launcher = new LauncherForm(file, lists,
+            (current, target) =>
+            {
+                Check(current == next && target.Name == "finished", "Confirmation used the wrong target.");
+                confirmations++;
+                return acceptDeletion;
+            },
+            (current, name, _) =>
+            {
+                Check(current == next && name == "finished", "Deletion used the wrong target.");
+                deletionRequests++;
+                if (disconnect)
+                    return Task.FromException<SessionOperationResult>(new IOException("simulated disconnect"));
+                deletionRows = deletionRows!.Where(row => row.Name != name).ToArray();
+                return Task.FromResult(new SessionOperationResult("deleted"));
+            });
         using var driver = new System.Windows.Forms.Timer { Interval = 20 };
         Exception? failure = null;
         driver.Tick += async (_, _) =>
@@ -122,6 +144,35 @@ internal static class ConnectionOptionsChecks
             Check(!Button(launcher, "再接続").Enabled && !Button(launcher, "新規作成").Enabled
                 && !Button(launcher, "セッションを閉じる").Enabled, "Old selections remained actionable.");
             Check(Settings.Load(file) == next, "Switch did not persist the replacement.");
+
+            deletionRows = [new("default", false, null), new("running", true, null),
+                new("unknown", false, "socket error"), new("finished", false, null)];
+            Button(launcher, "更新").PerformClick();
+            await Until(() => Rows(launcher).Items.Count == 4 && Button(launcher, "更新").Enabled);
+            var delete = Button(launcher, "セッションを削除");
+            for (var index = 0; index < 3; index++)
+            {
+                Rows(launcher).SelectedIndex = index;
+                Check(!delete.Enabled, "An ineligible session could be deleted.");
+            }
+            Rows(launcher).SelectedIndex = 3;
+            Check(delete.Enabled, "Stopped named session could not be deleted.");
+            delete.PerformClick();
+            Check(confirmations == 1 && deletionRequests == 0, "Cancel issued a delete.");
+
+            acceptDeletion = disconnect = true;
+            delete.PerformClick();
+            await Until(() => Button(launcher, "更新").Enabled
+                && Fields(launcher).Any(field => field.Text.Contains("削除結果は不明")));
+            Check(deletionRequests == 1 && Rows(launcher).Items.Count == 4,
+                "A disconnect retried deletion or removed an unverified row.");
+
+            disconnect = false;
+            delete.PerformClick();
+            await Until(() => Button(launcher, "更新").Enabled && Rows(launcher).Items.Count == 3);
+            Check(deletionRequests == 2 && !delete.Enabled
+                && Rows(launcher).Items.Cast<Session>().All(row => row.Name != "finished"),
+                "Successful deletion did not refresh the list.");
         }
 
         async Task<OptionsForm> OpenOptions(Settings draft, string action)
