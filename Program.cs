@@ -67,10 +67,10 @@ internal static class Remote
         return $"python3 -c '{decoder}' {script} {data}";
     }
 
-    internal static async Task<T> Query<T>(Settings settings, object request, CancellationToken closing)
+    internal static async Task<T> Query<T>(Settings settings, object request, CancellationToken closing, int timeoutSeconds = 15)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(closing);
-        deadline.CancelAfter(TimeSpan.FromSeconds(15));
+        deadline.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
         var info = new ProcessStartInfo(Ssh)
         {
             CreateNoWindow = true,
@@ -105,7 +105,7 @@ internal static class Remote
             }
             if (closing.IsCancellationRequested)
                 throw;
-            throw new TimeoutException("SSH の取得処理がタイムアウトしました。再試行できます。");
+            throw new TimeoutException("SSH の処理がタイムアウトしました。");
         }
     }
 
@@ -147,7 +147,8 @@ internal sealed record Session(string Name, bool Running, string? ConnectionErro
         $"{Name}  [{(Running ? "稼働中" : ConnectionError is null ? "停止済み" : "判定不能")}]";
 }
 
-internal sealed record Snapshot(Session[] Sessions, bool CanAttach, string Version);
+internal sealed record Snapshot(Session[] Sessions, bool CanAttach, bool CanStop, string Version);
+internal sealed record StopResult(string Outcome);
 
 internal sealed class LauncherForm : Form
 {
@@ -157,10 +158,12 @@ internal sealed class LauncherForm : Form
     private readonly ComboBox projects = new() { Dock = DockStyle.Fill, DropDownStyle = ComboBoxStyle.DropDownList };
     private readonly Button refresh = new() { Text = "更新", AutoSize = true };
     private readonly Button attach = new() { Text = "再接続", AutoSize = true, Enabled = false };
+    private readonly Button stop = new() { Text = "セッションを閉じる", AutoSize = true, Enabled = false };
     private readonly Button create = new() { Text = "新規作成", AutoSize = true, Enabled = false };
     private readonly TextBox status = new() { Dock = DockStyle.Fill, ReadOnly = true, Multiline = true, ScrollBars = ScrollBars.Vertical };
     private bool busy;
     private bool canAttach;
+    private bool canStop;
     private string[] pendingNames = [];
 
     internal LauncherForm(Settings settings)
@@ -182,7 +185,7 @@ internal sealed class LauncherForm : Form
         AddWide(layout, new Label { Text = "セッション", AutoSize = true }, 0);
         AddWide(layout, sessions, 1);
         var buttons = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill };
-        buttons.Controls.AddRange([refresh, attach]);
+        buttons.Controls.AddRange([refresh, attach, stop]);
         AddWide(layout, buttons, 2);
         projects.AccessibleName = "プロジェクト";
         layout.Controls.Add(projects, 0, 3);
@@ -196,6 +199,7 @@ internal sealed class LauncherForm : Form
         projects.SelectedIndexChanged += (_, _) => UpdateButtons();
         attach.Click += (_, _) => AttachSelected();
         sessions.DoubleClick += (_, _) => AttachSelected();
+        stop.Click += async (_, _) => await StopSelected();
         create.Click += (_, _) => CreateSelected();
         FormClosed += (_, _) => closing.Cancel();
     }
@@ -210,10 +214,11 @@ internal sealed class LauncherForm : Form
     {
         refresh.Enabled = !busy;
         attach.Enabled = !busy && canAttach && sessions.SelectedItem is Session { Running: true };
+        stop.Enabled = !busy && canStop && sessions.SelectedItem is Session { Running: true };
         create.Enabled = !busy && projects.SelectedItem is string && pendingNames.Length == 0;
     }
 
-    private async Task RefreshLists()
+    private async Task RefreshLists(string? stopMessage = null)
     {
         if (busy)
             return;
@@ -223,7 +228,7 @@ internal sealed class LauncherForm : Form
         var selectedProject = projects.SelectedItem as string;
         sessions.Items.Clear();
         projects.Items.Clear();
-        status.Text = "一覧を取得中…";
+        status.Text = stopMessage is null ? "一覧を取得中…" : $"{stopMessage}\n一覧を取得中…";
         var sessionQuery = Read(async () =>
         {
             var data = await Remote.Query<Snapshot>(settings, new { action = "sessions" }, closing.Token);
@@ -238,6 +243,9 @@ internal sealed class LauncherForm : Form
             return;
 
         var messages = new List<string>();
+        if (stopMessage is not null)
+            messages.Add(stopMessage);
+        canStop = snapshot?.CanStop == true;
         canAttach = snapshot?.CanAttach == true;
         if (snapshot is not null)
         {
@@ -246,6 +254,9 @@ internal sealed class LauncherForm : Form
             messages.Add(snapshot.Sessions.Any(row => row.Running) ? snapshot.Version : "稼働中のセッションはありません。");
             if (!canAttach)
                 messages.Add($"再接続の対象版を確認してください ({snapshot.Version})。");
+
+            if (!canStop)
+                messages.Add($"セッション停止の対象版を確認してください ({snapshot.Version})。");
 
             if (pendingNames.Length > 0)
             {
@@ -290,6 +301,41 @@ internal sealed class LauncherForm : Form
         {
             return (null, error.Message);
         }
+    }
+
+    private async Task StopSelected()
+    {
+        if (!stop.Enabled || sessions.SelectedItem is not Session { Running: true } target)
+            return;
+
+        busy = true;
+        UpdateButtons();
+        if (MessageBox.Show(this,
+                $"「{target.Name}」を停止しますか？\nセッション内のペインと実行中のプロセスが終了します。保存データは残ります。",
+                "セッションを閉じる", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+        {
+            busy = false;
+            UpdateButtons();
+            return;
+        }
+
+        status.Text = $"「{target.Name}」を停止中…";
+        // The CLI can spend up to 15 seconds waiting for the server to stop.
+        var (result, error) = await Read(() => Remote.Query<StopResult>(settings,
+            new { action = "stop", name = target.Name }, closing.Token, timeoutSeconds: 30));
+        if (closing.IsCancellationRequested)
+            return;
+
+        var message = result?.Outcome switch
+        {
+            "stopped" => $"「{target.Name}」を停止しました。",
+            "gone" => $"「{target.Name}」はすでに停止したか、一覧から消失しました。",
+            "busy" => $"「{target.Name}」は別の停止操作の処理中です。時間をおいて更新してください。",
+            _ => $"「{target.Name}」の停止結果は不明です。再操作の前に一覧を確認してください。\n{error}"
+        };
+        busy = false;
+        await RefreshLists(message);
     }
 
     private void AttachSelected()

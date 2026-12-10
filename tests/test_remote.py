@@ -36,6 +36,50 @@ class LauncherTests(unittest.TestCase):
             remote.main(request)
         call.assert_not_called()
 
+    @patch.object(remote.subprocess, "check_output", return_value="herdr 0.9.5")
+    @patch.object(remote.subprocess, "run")
+    @patch.object(remote, "session_list")
+    def test_stop_uses_only_explicit_running_target(self, listing, run, version):
+        with tempfile.TemporaryDirectory() as home, patch.object(Path, "home", return_value=Path(home)):
+            for name in ("default", "--session"):
+                target = {"name": name, "running": True, "default": name == "default"}
+                listing.return_value = [target, {"name": "other", "running": True, "default": False}]
+                run.return_value.returncode = 0
+                run.return_value.stdout = json.dumps({"stopped": True, "session": dict(target, running=False)})
+                self.assertEqual(remote.stop_session("herdr", name), "stopped")
+                run.assert_called_once_with(["herdr", "session", "stop", "--json", "--", name],
+                                            stdout=remote.subprocess.PIPE, text=True)
+                run.reset_mock()
+            listing.return_value = [{"name": "other", "running": True, "default": False}]
+            self.assertEqual(remote.stop_session("herdr", "default"), "gone")
+            listing.return_value.append({"name": "default", "running": True, "default": False})
+            with self.assertRaises(RuntimeError):
+                remote.stop_session("herdr", "default")
+            version.return_value = "herdr unknown"
+            with self.assertRaises(RuntimeError):
+                remote.stop_session("herdr", "other")
+            run.assert_not_called()
+
+    @patch.object(remote.subprocess, "check_output", return_value="herdr 0.9.5")
+    @patch.object(remote, "session_list", return_value=[{"name": "work", "running": True, "default": False}])
+    @patch.object(remote.subprocess, "run")
+    def test_stop_blocks_duplicate_and_rejects_unverified_result(self, run, listing, version):
+        with tempfile.TemporaryDirectory() as home, patch.object(Path, "home", return_value=Path(home)):
+            lock = Path(home) / ".cache/herdr-ssh-launcher/stop/work"
+            lock.parent.mkdir(parents=True)
+            with lock.open("a") as handle:
+                remote.fcntl.flock(handle, remote.fcntl.LOCK_EX)
+                self.assertEqual(remote.stop_session("herdr", "work"), "busy")
+                run.assert_not_called()
+            run.return_value.returncode = 1
+            run.return_value.stdout = '{"error":{"code":"session_stop_failed"}}'
+            with self.assertRaisesRegex(RuntimeError, "session_stop_failed"):
+                remote.stop_session("herdr", "work")
+            run.return_value.returncode = 0
+            run.return_value.stdout = '{"stopped":true,"session":{"name":"other","running":false,"default":false}}'
+            with self.assertRaises(RuntimeError):
+                remote.stop_session("herdr", "work")
+
     @patch.object(remote, "session_list", return_value=[{"name": "project-used", "running": False}])
     @patch.object(remote.subprocess, "call", return_value=0)
     def test_new_session_skips_saved_name(self, call, listing):
