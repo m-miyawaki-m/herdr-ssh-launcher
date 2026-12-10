@@ -1,0 +1,8 @@
+# .NET build and publish output
+/bin/
+/obj/
+/publish/
+
+# Python test cache
+__pycache__/
+*.pyc
