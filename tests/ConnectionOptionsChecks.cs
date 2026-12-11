@@ -198,6 +198,7 @@ internal static class ConnectionOptionsChecks
             Check(lockedDuringConfirmation && lockedDuringDeletion, "Tabs could change during a deletion.");
 
             await VerifyTabs();
+            await VerifyInlineEditor();
             VerifyLegacyMigration();
         }
 
@@ -262,6 +263,70 @@ internal static class ConnectionOptionsChecks
             Check(stored.Profiles.Select(profile => profile.Connection).SequenceEqual([next, windows, other]),
                 "Tabs were not saved with their connections.");
         }
+
+        async Task VerifyInlineEditor()
+        {
+            var tabs = Tabs(launcher);
+            Check(tabs.SelectedIndex == 0 && Field(launcher, "SSH の Host 別名").Text == next.Host
+                && Field(launcher, "WSL の検索ルート").Text == next.Root,
+                "The editor did not show the selected tab.");
+            tabs.SelectedIndex = 1;
+            await Until(() => Button(launcher, "更新").Enabled && Field(launcher, "WSL の検索ルート").Text == "/mnt/c/example-dev");
+            var savedText = File.ReadAllText(file);
+
+            Input(launcher, new Settings("invalid-example", "/mnt/c/example-dev"));
+            Button(launcher, "接続テスト").PerformClick();
+            await Until(() => EditorStatus().Contains("接続テストに失敗") && tabs.Enabled);
+            Check(File.ReadAllText(file) == savedText && launcher.Text.Contains(next.Host),
+                "A failed connection test changed the saved settings.");
+
+            var draft = new Settings(next.Host, "~/example-draft");
+            held = draft;
+            heldSessions = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            heldProjects = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            Input(launcher, draft);
+            Button(launcher, "接続テスト").PerformClick();
+            Check(!tabs.Enabled && !Button(launcher, "＋").Enabled && !Button(launcher, "保存").Enabled,
+                "The tab could change during a connection test.");
+            heldSessions.SetResult(SnapshotFor(next.Host));
+            heldProjects.SetResult([draft.Root]);
+            await Until(() => EditorStatus().Contains("接続に成功") && tabs.Enabled);
+            held = null;
+            Check(File.ReadAllText(file) == savedText && tabs.SelectedIndex == 1, "A connection test saved its draft.");
+
+            Button(launcher, "キャンセル").PerformClick();
+            Check(Field(launcher, "SSH の Host 別名").Text == next.Host
+                && Field(launcher, "WSL の検索ルート").Text == "/mnt/c/example-dev" && File.ReadAllText(file) == savedText,
+                "Cancel did not restore the saved settings.");
+
+            Input(launcher, new Settings(next.Host, "relative"));
+            Button(launcher, "保存").PerformClick();
+            Check(EditorStatus().Contains("検索ルートは") && File.ReadAllText(file) == savedText,
+                "Invalid input replaced the saved settings.");
+
+            var before = ProfileStore.Load(file).Profiles;
+            var windows = new Settings(next.Host, "/mnt/c/example-work");
+            Input(launcher, windows);
+            Button(launcher, "保存").PerformClick();
+            await Until(() => Button(launcher, "更新").Enabled && Projects(launcher).SequenceEqual([windows.Root]));
+            var after = ProfileStore.Load(file);
+            Check(after.SelectedIndex == 1 && after.Profiles.Length == 3
+                && after.Profiles[1] == (before[1] with { Root = windows.Root })
+                && after.Profiles[0] == before[0] && after.Profiles[2] == before[2]
+                && tabs.TabPages[1].Text == before[1].Name && launcher.Text.Contains(windows.Root),
+                "Saving changed another tab or did not apply to the selected tab.");
+
+            tabs.SelectedIndex = 0;
+            await Until(() => Button(launcher, "更新").Enabled && Field(launcher, "WSL の検索ルート").Text == next.Root);
+            var wsl = new Settings(next.Host, "~/example-projects");
+            Input(launcher, wsl);
+            Button(launcher, "保存").PerformClick();
+            await Until(() => Button(launcher, "更新").Enabled && Projects(launcher).SequenceEqual([wsl.Root]));
+            Check(ProfileStore.Load(file).Profiles.Select(profile => profile.Connection).Take(2).SequenceEqual([wsl, windows]),
+                "A WSL path and a Windows path could not be saved as tabs of the same host.");
+        }
+
+        string EditorStatus() => Field(launcher, "接続設定の状態").Text;
 
         void VerifyLegacyMigration()
         {
