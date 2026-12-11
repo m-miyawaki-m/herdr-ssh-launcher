@@ -8,7 +8,7 @@
     <StartupObject>HerdrLauncher.ConnectionOptionsChecks</StartupObject>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="../Program.cs;../Settings.cs;../OptionsForm.cs" />
+    <Compile Include="../Program.cs;../Settings.cs;../OptionsForm.cs;../NewProjectForm.cs" />
     <EmbeddedResource Include="../remote.py" LogicalName="HerdrLauncher.remote.py" />
   </ItemGroup>
 </Project>

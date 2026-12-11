@@ -179,6 +179,46 @@ class LauncherTests(unittest.TestCase):
         create.assert_not_called()
         self.assertFalse((root / "gone").exists())
 
+    def test_new_project_name_is_one_directory(self):
+        for name in ("", ".", "..", "a/b", "a\\b", "../x", "a\nb", " lead", "trail ", "x" * 256):
+            self.assertIsNotNone(remote.folder_name_problem(name), name)
+        for name in ("new-app", "空白 ' \"quote\"", "$(touch pwned)", "-rf"):
+            self.assertIsNone(remote.folder_name_problem(name), name)
+
+    def test_create_project_never_reuses_or_escapes(self):
+        with tempfile.TemporaryDirectory() as base:
+            root = Path(base).resolve() / "dev"
+            root.mkdir()
+            outside = Path(base).resolve() / "outside"
+            outside.mkdir()
+            created = remote.create_project(str(root), "$(touch pwned)")
+            self.assertEqual(created, {"outcome": "created", "path": str(root / "$(touch pwned)")})
+            self.assertTrue((root / "$(touch pwned)").is_dir())
+            self.assertFalse((root / "pwned").exists())
+
+            (root / "$(touch pwned)" / "keep").write_text("data")
+            self.assertEqual(remote.create_project(str(root), "$(touch pwned)")["outcome"], "exists")
+            self.assertEqual((root / "$(touch pwned)" / "keep").read_text(), "data")
+            (root / "file").write_text("")
+            self.assertEqual(remote.create_project(str(root), "file")["outcome"], "exists")
+            (root / "link").symlink_to(outside / "target", target_is_directory=True)
+            self.assertEqual(remote.create_project(str(root), "link")["outcome"], "exists")
+            self.assertFalse((outside / "target").exists())
+
+            self.assertEqual(remote.create_project(str(root), "../escape")["outcome"], "invalid")
+            self.assertFalse((Path(base) / "escape").exists())
+            self.assertEqual(remote.create_project(str(root / "missing"), "new")["outcome"], "failed")
+            self.assertFalse((root / "missing").exists())
+
+    def test_concurrent_new_project_is_created_once(self):
+        from concurrent.futures import ThreadPoolExecutor
+        with tempfile.TemporaryDirectory() as base:
+            root = Path(base).resolve()
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                results = list(pool.map(lambda _: remote.create_project(str(root), "same")["outcome"], range(16)))
+            self.assertEqual(results.count("created"), 1)
+            self.assertEqual(results.count("exists"), 15)
+
 
 if __name__ == "__main__":
     unittest.main()
