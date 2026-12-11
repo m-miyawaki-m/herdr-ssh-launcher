@@ -155,6 +155,22 @@ internal sealed record ConnectionLists(
     Func<Settings, CancellationToken, Task<string[]>> Projects)
 {
     internal static readonly ConnectionLists Ssh = new(Remote.Sessions, Remote.Projects);
+
+    /// <summary>Fetches both lists with the draft settings without saving them. Returns the message to show.</summary>
+    internal async Task<string> Test(Settings candidate, CancellationToken token)
+    {
+        try
+        {
+            var sessions = Sessions(candidate, token);
+            var projects = Projects(candidate, token);
+            await Task.WhenAll(sessions, projects);
+            return "接続に成功し、セッション一覧と検索ルートを確認しました。";
+        }
+        catch (Exception error) when (Remote.IsQueryError(error))
+        {
+            return $"接続テストに失敗しました。\r\n{error.Message}";
+        }
+    }
 }
 
 internal sealed class LauncherForm : Form
@@ -172,6 +188,18 @@ internal sealed class LauncherForm : Form
     private readonly CancellationTokenSource closing = new();
     private readonly TabControl tabs = new() { Dock = DockStyle.Fill, ShowToolTips = true };
     private readonly Button addTab = new() { Text = "＋", AutoSize = true };
+    // Connection settings of the selected tab, edited in place below the tabs.
+    private readonly TextBox editHost = new() { Dock = DockStyle.Fill, AccessibleName = "SSH の Host 別名" };
+    private readonly TextBox editRoot = new() { Dock = DockStyle.Fill, AccessibleName = "WSL の検索ルート" };
+    private readonly Button testEdit = new() { Text = "接続テスト", AutoSize = true };
+    private readonly Button saveEdit = new() { Text = "保存", AutoSize = true };
+    private readonly Button cancelEdit = new() { Text = "キャンセル", AutoSize = true };
+    private readonly TextBox editStatus = new()
+    {
+        Dock = DockStyle.Fill, ReadOnly = true, Multiline = true, ScrollBars = ScrollBars.Vertical,
+        AccessibleName = "接続設定の状態"
+    };
+    private bool editorTesting;
     private readonly ListBox sessions = new() { Dock = DockStyle.Fill };
     private readonly ComboBox projects = new() { Dock = DockStyle.Fill, DropDownStyle = ComboBoxStyle.DropDownList };
     private readonly Button options = new() { Text = "オプション", AutoSize = true };
@@ -201,14 +229,15 @@ internal sealed class LauncherForm : Form
             Remote.Query<SessionOperationResult>(current, new { action = "delete", name }, token));
         store = ProfileStore.Load(settingsFile);
         ApplyActiveProfile();
-        ClientSize = new Size(620, 480);
-        MinimumSize = new Size(460, 370);
+        ClientSize = new Size(620, 600);
+        MinimumSize = new Size(460, 490);
         AutoScaleMode = AutoScaleMode.Dpi;
 
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(12), ColumnCount = 2, RowCount = 6 };
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(12), ColumnCount = 2, RowCount = 7 };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
@@ -218,15 +247,16 @@ internal sealed class LauncherForm : Form
         addTab.AccessibleName = "接続タブを追加";
         layout.Controls.Add(tabs, 0, 0);
         layout.Controls.Add(addTab, 1, 0);
-        AddWide(layout, new Label { Text = "セッション", AutoSize = true }, 1);
-        AddWide(layout, sessions, 2);
+        AddWide(layout, ConnectionEditor(), 1);
+        AddWide(layout, new Label { Text = "セッション", AutoSize = true }, 2);
+        AddWide(layout, sessions, 3);
         var buttons = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill };
         buttons.Controls.AddRange([refresh, attach, stop, delete, options]);
-        AddWide(layout, buttons, 3);
+        AddWide(layout, buttons, 4);
         projects.AccessibleName = "プロジェクト";
-        layout.Controls.Add(projects, 0, 4);
-        layout.Controls.Add(create, 1, 4);
-        AddWide(layout, status, 5);
+        layout.Controls.Add(projects, 0, 5);
+        layout.Controls.Add(create, 1, 5);
+        AddWide(layout, status, 6);
         Controls.Add(layout);
 
         SyncTabs();
@@ -245,6 +275,11 @@ internal sealed class LauncherForm : Form
         };
         addTab.Click += async (_, _) => await EditProfile(add: true);
         options.Click += async (_, _) => await EditProfile(add: false);
+        editHost.TextChanged += (_, _) => editStatus.Clear();
+        editRoot.TextChanged += (_, _) => editStatus.Clear();
+        testEdit.Click += async (_, _) => await TestEditor();
+        saveEdit.Click += async (_, _) => await SaveEditor();
+        cancelEdit.Click += (_, _) => CancelEditor();
         refresh.Click += async (_, _) => await RefreshLists();
         sessions.SelectedIndexChanged += (_, _) => UpdateButtons();
         projects.SelectedIndexChanged += (_, _) => UpdateButtons();
@@ -262,10 +297,108 @@ internal sealed class LauncherForm : Form
         panel.SetColumnSpan(control, 2);
     }
 
+    private TableLayoutPanel ConnectionEditor()
+    {
+        var editor = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 2, RowCount = 4, Margin = new Padding(0, 0, 0, 6)
+        };
+        editor.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        editor.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        editor.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        editor.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        editor.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        editor.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
+        var row = 0;
+        foreach (var field in new[] { editHost, editRoot })
+        {
+            editor.Controls.Add(new Label { Text = field.AccessibleName, AutoSize = true, Anchor = AnchorStyles.Left }, 0, row);
+            editor.Controls.Add(field, 1, row++);
+        }
+        var buttons = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, Margin = Padding.Empty };
+        buttons.Controls.AddRange([testEdit, saveEdit, cancelEdit]);
+        editor.Controls.Add(buttons, 0, row);
+        editor.SetColumnSpan(buttons, 2);
+        editor.Controls.Add(editStatus, 0, row + 1);
+        editor.SetColumnSpan(editStatus, 2);
+        return editor;
+    }
+
+    private void LoadEditor()
+    {
+        editHost.Text = store.Active?.Host ?? "";
+        editRoot.Text = store.Active?.Root ?? "";
+        editStatus.Clear();
+    }
+
+    private Profile? ReadEditor()
+    {
+        if (store.Active is not { } active)
+            return null;
+        var candidate = active with { Host = editHost.Text.Trim(), Root = editRoot.Text };
+        if (candidate.ValidationError is not { } problem)
+            return candidate;
+        editStatus.Text = problem;
+        return null;
+    }
+
+    private async Task TestEditor()
+    {
+        if (!testEdit.Enabled || ReadEditor() is not { } candidate)
+            return;
+
+        // The tab and the draft stay fixed until the test ends. Nothing is saved.
+        editorTesting = true;
+        UpdateButtons();
+        editStatus.Text = "接続をテスト中…";
+        var message = await lists.Test(candidate.Connection, closing.Token);
+        if (closing.IsCancellationRequested)
+            return;
+        editorTesting = false;
+        editStatus.Text = message;
+        UpdateButtons();
+    }
+
+    private async Task SaveEditor()
+    {
+        if (!saveEdit.Enabled || ReadEditor() is not { } candidate)
+            return;
+
+        // Only the selected tab changes. The other tabs are written back as loaded.
+        var updated = store.Put(store.SelectedIndex, candidate);
+        try
+        {
+            updated.Save(settingsFile);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            editStatus.Text = $"設定を保存できません。\r\n{error.Message}";
+            return;
+        }
+
+        InterruptRefresh();
+        busy = false;
+        store = updated;
+        SyncTabs();
+        var saved = $"「{candidate.Name}」の接続設定を保存しました。";
+        var activation = ActivateProfile(reloadSessions: true, saved);
+        editStatus.Text = saved;
+        await activation;
+    }
+
+    private void CancelEditor()
+    {
+        if (!cancelEdit.Enabled)
+            return;
+        LoadEditor();
+        editStatus.Text = "保存済みの設定に戻しました。";
+    }
+
     private void ApplyActiveProfile()
     {
         var active = store.Active;
         settings = active?.ValidationError is null ? active?.Connection : null;
+        LoadEditor();
         Text = active is not null && settings is { } current
             ? $"herdr SSHランチャー — {active.Name}: {current.Host} · {current.Root}"
             : "herdr SSHランチャー — 接続先未設定";
@@ -298,8 +431,11 @@ internal sealed class LauncherForm : Form
     private void UpdateButtons()
     {
         var ready = !busy && settings is not null;
-        // Tabs stay switchable while lists load, but not while a stop or delete is in progress.
-        options.Enabled = tabs.Enabled = addTab.Enabled = !busy || activeRefresh is not null;
+        // Tabs stay switchable while lists load, but not while a stop, delete or connection test is in progress.
+        var switchable = !editorTesting && (!busy || activeRefresh is not null);
+        options.Enabled = tabs.Enabled = addTab.Enabled = switchable;
+        editHost.Enabled = editRoot.Enabled = testEdit.Enabled = saveEdit.Enabled = cancelEdit.Enabled =
+            switchable && store.Profiles.Length > 0;
         refresh.Enabled = ready;
         attach.Enabled = ready && canAttach && sessions.SelectedItem is Session { Running: true };
         stop.Enabled = ready && canStop && sessions.SelectedItem is Session { Running: true };

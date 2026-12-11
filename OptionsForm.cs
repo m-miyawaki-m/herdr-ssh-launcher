@@ -84,24 +84,11 @@ internal sealed class OptionsForm : Form
 
         name.Enabled = host.Enabled = root.Enabled = test.Enabled = save.Enabled = false;
         status.Text = "接続をテスト中…";
-        try
-        {
-            var sessions = lists.Sessions(candidate, closing.Token);
-            var projects = lists.Projects(candidate, closing.Token);
-            await Task.WhenAll(sessions, projects);
-            if (!closing.IsCancellationRequested)
-                status.Text = "接続に成功し、セッション一覧と検索ルートを確認しました。";
-        }
-        catch (Exception error) when (Remote.IsQueryError(error))
-        {
-            if (!closing.IsCancellationRequested)
-                status.Text = $"接続テストに失敗しました。\r\n{error.Message}";
-        }
-        finally
-        {
-            if (!closing.IsCancellationRequested)
-                name.Enabled = host.Enabled = root.Enabled = test.Enabled = save.Enabled = true;
-        }
+        var message = await lists.Test(candidate, closing.Token);
+        if (closing.IsCancellationRequested)
+            return;
+        status.Text = message;
+        name.Enabled = host.Enabled = root.Enabled = test.Enabled = save.Enabled = true;
     }
 
     private void SaveProfile(Action<Profile> persist)
