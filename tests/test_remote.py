@@ -148,6 +148,37 @@ class LauncherTests(unittest.TestCase):
             finally:
                 os.chdir(previous)
 
+    def test_existing_project_check_never_creates_folders(self):
+        previous = Path.cwd()
+        with tempfile.TemporaryDirectory() as base:
+            root = Path(base).resolve() / "dev"
+            (root / "work").mkdir(parents=True)
+            (root / "file").write_text("")
+            try:
+                self.assertEqual(remote.check_project(root, "work"), "ok")
+                self.assertEqual(remote.check_project(root, "gone"), "missing")
+                self.assertEqual(remote.check_project(root, "file"), "missing")
+                with self.assertRaisesRegex(RuntimeError, "gone"):
+                    remote.open_project(root, "gone")
+                self.assertEqual(sorted(p.name for p in root.iterdir()), ["file", "work"])
+            finally:
+                os.chdir(previous)
+
+    @patch.object(remote, "herdr_binary", return_value="herdr")
+    @patch.object(remote, "create")
+    def test_vanished_project_does_not_start_session(self, create, binary):
+        previous = Path.cwd()
+        with tempfile.TemporaryDirectory() as base:
+            root = Path(base).resolve()
+            try:
+                with self.assertRaisesRegex(RuntimeError, "見つかりません"):
+                    remote.main({"action": "create", "root": str(root), "project": "gone",
+                                 "names": ["gone-0123456789abcdef0123"]})
+            finally:
+                os.chdir(previous)
+        create.assert_not_called()
+        self.assertFalse((root / "gone").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -69,6 +69,22 @@ def enter_project(root, name):
         os.close(fd)
 
 
+def check_project(root, name):
+    """Reports whether an existing project folder can be opened. Never creates it."""
+    try:
+        enter_project(root, name)
+    except (FileNotFoundError, NotADirectoryError):
+        return "missing"
+    return "ok"
+
+
+def open_project(root, name):
+    try:
+        enter_project(root, name)
+    except (FileNotFoundError, NotADirectoryError):
+        raise RuntimeError(f"選択したフォルダ「{name}」が見つかりません。ランチャーで一覧を更新してください。") from None
+
+
 def create(binary, names):
     lock_dir = Path.home() / ".cache/herdr-ssh-launcher"
     lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -174,6 +190,9 @@ def main(request):
         root = root_path(request["root"])
         print(json.dumps(sorted(p.name for p in root.iterdir() if p.is_dir())))
         return 0
+    if action == "check_project":
+        print(json.dumps({"outcome": check_project(root_path(request["root"]), request["project"])}))
+        return 0
 
     # These settings can otherwise select a different inherited session/socket.
     for key in ("HERDR_SESSION", "HERDR_SOCKET_PATH", "HERDR_ENV"):
@@ -204,7 +223,7 @@ def main(request):
             raise RuntimeError("対象セッションが終了しました。一覧を更新してください。")
         return subprocess.call([binary, "--session", name, "client"])
     if action == "create":
-        enter_project(root_path(request["root"]), request["project"])
+        open_project(root_path(request["root"]), request["project"])
         return create(binary, request["names"])
     raise ValueError("未対応の操作です。")
 
