@@ -9,6 +9,15 @@ internal static class ConnectionOptionsChecks
         var directory = Directory.CreateTempSubdirectory();
         var file = Path.Combine(directory.FullName, "settings.json");
         var requests = new List<Settings>();
+        var sessionRequests = new List<Settings>();
+        var projectRequests = new List<Settings>();
+        Settings? held = null;
+        var heldSessions = new TaskCompletionSource<Snapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var heldProjects = new TaskCompletionSource<string[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+        CancellationToken heldToken = default;
+        var lockedDuringConfirmation = true;
+        var lockedDuringDeletion = true;
+        Form? shown = null;
         var lateSessions = new TaskCompletionSource<Snapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
         var lateProjects = new TaskCompletionSource<string[]>(TaskCreationOptions.RunContinuationsAsynchronously);
         var delay = false;
@@ -24,6 +33,12 @@ internal static class ConnectionOptionsChecks
             (settings, token) =>
             {
                 requests.Add(settings);
+                sessionRequests.Add(settings);
+                if (settings == held)
+                {
+                    heldToken = token;
+                    return heldSessions.Task;
+                }
                 if (settings.Host == "invalid-example")
                     return Task.FromException<Snapshot>(new IOException("test failure"));
                 if (delay && settings == original)
@@ -31,13 +46,16 @@ internal static class ConnectionOptionsChecks
                     abandoned = token;
                     return lateSessions.Task;
                 }
-                return Task.FromResult(deletionRows is not null && settings == next
+                return Task.FromResult(deletionRows is not null && settings.Host == next.Host
                     ? new Snapshot(deletionRows, true, true, "herdr 0.9.5", CanDelete: true)
                     : SnapshotFor(settings.Host));
             },
             (settings, _) =>
             {
                 requests.Add(settings);
+                projectRequests.Add(settings);
+                if (settings == held)
+                    return heldProjects.Task;
                 return delay && settings == original
                     ? lateProjects.Task : Task.FromResult(new[] { settings.Root });
             });
@@ -46,18 +64,21 @@ internal static class ConnectionOptionsChecks
             (current, target) =>
             {
                 Check(current == next && target.Name == "finished", "Confirmation used the wrong target.");
+                lockedDuringConfirmation &= !Tabs(shown!).Enabled && !Button(shown!, "＋").Enabled;
                 confirmations++;
                 return acceptDeletion;
             },
             (current, name, _) =>
             {
                 Check(current == next && name == "finished", "Deletion used the wrong target.");
+                lockedDuringDeletion &= !Tabs(shown!).Enabled && !Button(shown!, "＋").Enabled;
                 deletionRequests++;
                 if (disconnect)
                     return Task.FromException<SessionOperationResult>(new IOException("simulated disconnect"));
                 deletionRows = deletionRows!.Where(row => row.Name != name).ToArray();
                 return Task.FromResult(new SessionOperationResult("deleted"));
             });
+        shown = launcher;
         using var driver = new System.Windows.Forms.Timer { Interval = 20 };
         Exception? failure = null;
         driver.Tick += async (_, _) =>
@@ -94,9 +115,10 @@ internal static class ConnectionOptionsChecks
         async Task Verify()
         {
             var dialog = await FindOptions();
-            Check(Field(dialog, "SSH の Host 別名").Text == "" && Field(dialog, "WSL の検索ルート").Text == "",
+            Check(Field(dialog, "タブの表示名").Text == "" && Field(dialog, "SSH の Host 別名").Text == ""
+                && Field(dialog, "WSL の検索ルート").Text == "",
                 "First launch did not show empty fields.");
-            Check(requests.Count == 0 && Settings.Load(file) is null, "First launch contacted a host or saved settings.");
+            Check(requests.Count == 0 && Saved() is null, "First launch contacted a host or saved settings.");
             Input(dialog, new Settings("invalid-example", original.Root));
             Button(dialog, "接続テスト").PerformClick();
             await Until(() => Fields(dialog).Any(field => field.Text.Contains("接続テストに失敗")));
@@ -105,14 +127,14 @@ internal static class ConnectionOptionsChecks
             Input(dialog, original);
             Button(dialog, "接続テスト").PerformClick();
             await Until(() => Fields(dialog).Any(field => field.Text.Contains("接続に成功")));
-            Check(Settings.Load(file) is null, "Connection test saved its draft.");
+            Check(Saved() is null, "Connection test saved its draft.");
             Button(dialog, "キャンセル").PerformClick();
             await Until(() => !dialog.Visible && Button(launcher, "オプション").Enabled);
-            Check(requests.Count == 4 && Settings.Load(file) is null, "Cancel started a query or saved its draft.");
+            Check(requests.Count == 4 && Saved() is null, "Cancel started a query or saved its draft.");
             Check(!Button(launcher, "更新").Enabled, "Unconfigured launcher allowed a refresh.");
             await OpenOptions(original, "保存");
             await Until(() => Rows(launcher).Items.Count == 1);
-            Check(Settings.Load(file) == original && launcher.Text.Contains(original.Host), "Save did not apply both fields.");
+            Check(Saved() == original && launcher.Text.Contains(original.Host), "Save did not apply both fields.");
 
             using (var reopened = new LauncherForm(file, lists))
                 Check(reopened.Text.Contains(original.Host) && reopened.Text.Contains(original.Root),
@@ -120,11 +142,11 @@ internal static class ConnectionOptionsChecks
 
             var prior = requests.Count;
             dialog = await OpenOptions(new Settings("-invalid", "relative"), "保存");
-            Check(dialog.Visible && Settings.Load(file) == original, "Invalid input replaced settings.");
+            Check(dialog.Visible && Saved() == original, "Invalid input replaced settings.");
             Input(dialog, next);
             Button(dialog, "キャンセル").PerformClick();
             await Until(() => !dialog.Visible);
-            Check(Settings.Load(file) == original && requests.Count == prior, "Cancel changed the active connection.");
+            Check(Saved() == original && requests.Count == prior, "Cancel changed the active connection.");
 
             Rows(launcher).SelectedIndex = 0;
             Descendants(launcher).OfType<ComboBox>().Single().SelectedIndex = 0;
@@ -143,7 +165,7 @@ internal static class ConnectionOptionsChecks
                 "An abandoned response replaced the new lists.");
             Check(!Button(launcher, "再接続").Enabled && !Button(launcher, "新規作成").Enabled
                 && !Button(launcher, "セッションを閉じる").Enabled, "Old selections remained actionable.");
-            Check(Settings.Load(file) == next, "Switch did not persist the replacement.");
+            Check(Saved() == next, "Switch did not persist the replacement.");
 
             deletionRows = [new("default", false, null), new("running", true, null),
                 new("unknown", false, "socket error"), new("finished", false, null)];
@@ -173,7 +195,101 @@ internal static class ConnectionOptionsChecks
             Check(deletionRequests == 2 && !delete.Enabled
                 && Rows(launcher).Items.Cast<Session>().All(row => row.Name != "finished"),
                 "Successful deletion did not refresh the list.");
+            Check(lockedDuringConfirmation && lockedDuringDeletion, "Tabs could change during a deletion.");
+
+            await VerifyTabs();
+            VerifyLegacyMigration();
         }
+
+        async Task VerifyTabs()
+        {
+            var tabs = Tabs(launcher);
+            Check(tabs.TabPages.Count == 1 && tabs.TabPages[0].Text == original.Host,
+                "The single connection was not shown as the first tab.");
+
+            // Same SSH host, different root: the session list is shared, the projects follow the tab.
+            var windows = new Settings(next.Host, "/mnt/c/example-dev");
+            var sessionsBefore = sessionRequests.Count;
+            var dialog = await OpenAddTab("Windows", windows);
+            Check(dialog.Text == "接続タブを追加", "The add button did not open the add dialog.");
+            await Until(() => tabs.TabPages.Count == 2 && Button(launcher, "更新").Enabled
+                && Projects(launcher).SequenceEqual([windows.Root]));
+            Check(tabs.SelectedIndex == 1 && tabs.TabPages[1].Text == "Windows" && launcher.Text.Contains(windows.Root),
+                "The added tab was not selected.");
+            Check(sessionRequests.Count == sessionsBefore && Rows(launcher).Items.Count == 3
+                && projectRequests[^1] == windows,
+                "A tab on the same host reloaded or replaced the session list.");
+
+            // Another SSH host: both lists follow the tab.
+            var other = new Settings("example-wsl-c", "~/example-c");
+            await OpenAddTab("", other);
+            await Until(() => tabs.TabPages.Count == 3 && Button(launcher, "更新").Enabled
+                && Projects(launcher).SequenceEqual([other.Root]));
+            Check(tabs.TabPages[2].Text == other.Host && SessionNames().SequenceEqual([other.Host]),
+                "A tab on another host kept the previous session list.");
+
+            // A slow response for the tab left behind must not reach the current tab.
+            held = other;
+            Button(launcher, "更新").PerformClick();
+            await Until(() => heldToken.CanBeCanceled && tabs.Enabled);
+            tabs.SelectedIndex = 1;
+            await Until(() => Button(launcher, "更新").Enabled && Rows(launcher).Items.Count == 3
+                && Projects(launcher).SequenceEqual([windows.Root]));
+            Check(heldToken.IsCancellationRequested, "Switching tabs did not cancel the abandoned request.");
+            heldSessions.SetResult(SnapshotFor(other.Host));
+            heldProjects.SetResult([other.Root]);
+            await Task.Delay(100);
+            Check(SessionNames().All(name => name != other.Host) && Projects(launcher).SequenceEqual([windows.Root]),
+                "A late response for another tab replaced the current lists.");
+            held = null;
+
+            sessionsBefore = sessionRequests.Count;
+            tabs.SelectedIndex = 0;
+            await Until(() => Button(launcher, "更新").Enabled && Projects(launcher).SequenceEqual([next.Root]));
+            Check(sessionRequests.Count == sessionsBefore && Rows(launcher).Items.Count == 3,
+                "Switching between tabs on the same host reloaded the session list.");
+
+            using (var reopened = new LauncherForm(file, lists))
+            {
+                var restored = Tabs(reopened);
+                Check(restored.TabPages.Count == 3 && restored.SelectedIndex == 0
+                    && restored.TabPages.Cast<TabPage>().Select(page => page.Text)
+                        .SequenceEqual([original.Host, "Windows", other.Host])
+                    && reopened.Text.Contains(next.Root),
+                    "Restart did not restore the tabs and the selection.");
+            }
+            var stored = ProfileStore.Load(file);
+            Check(stored.Profiles.Select(profile => profile.Connection).SequenceEqual([next, windows, other]),
+                "Tabs were not saved with their connections.");
+        }
+
+        void VerifyLegacyMigration()
+        {
+            var legacyFile = Path.Combine(directory.FullName, "legacy.json");
+            File.WriteAllText(legacyFile, "{\"host\":\"example-wsl-legacy\",\"root\":\"~/example-legacy\"}");
+            var migrated = ProfileStore.Load(legacyFile);
+            Check(migrated.Profiles.Length == 1
+                && migrated.Active == new Profile("example-wsl-legacy", "example-wsl-legacy", "~/example-legacy"),
+                "The single connection setting was not migrated to the first tab.");
+            using var legacy = new LauncherForm(legacyFile, lists);
+            Check(Tabs(legacy).TabPages.Count == 1 && legacy.Text.Contains("example-wsl-legacy")
+                && legacy.Text.Contains("~/example-legacy"),
+                "The migrated tab was not used at startup.");
+        }
+
+        async Task<OptionsForm> OpenAddTab(string name, Settings draft)
+        {
+            launcher.BeginInvoke(() => Button(launcher, "＋").PerformClick());
+            var dialog = await FindOptions();
+            Check(Fields(dialog).All(field => field.Text == ""), "The add dialog was not empty.");
+            Field(dialog, "タブの表示名").Text = name;
+            Input(dialog, draft);
+            Button(dialog, "保存").PerformClick();
+            return dialog;
+        }
+
+        Settings? Saved() => ProfileStore.Load(file).Active?.Connection;
+        IEnumerable<string> SessionNames() => Rows(launcher).Items.Cast<Session>().Select(row => row.Name);
 
         async Task<OptionsForm> OpenOptions(Settings draft, string action)
         {
@@ -200,6 +316,9 @@ internal static class ConnectionOptionsChecks
 
     private static Snapshot SnapshotFor(string name) => new([new Session(name, true, null)], true, true, "test");
     private static ListBox Rows(Form form) => Descendants(form).OfType<ListBox>().Single();
+    private static TabControl Tabs(Form form) => Descendants(form).OfType<TabControl>().Single();
+    private static IEnumerable<string> Projects(Form form) =>
+        Descendants(form).OfType<ComboBox>().Single().Items.Cast<string>();
     private static Button Button(Form form, string text) => Descendants(form).OfType<Button>().Single(button => button.Text == text);
     private static IEnumerable<TextBox> Fields(Form form) => Descendants(form).OfType<TextBox>();
     private static TextBox Field(Form form, string name) => Fields(form).Single(field => field.AccessibleName == name);
