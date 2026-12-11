@@ -18,6 +18,10 @@ internal static class ConnectionOptionsChecks
         var lockedDuringConfirmation = true;
         var lockedDuringDeletion = true;
         Form? shown = null;
+        var missingProjects = new HashSet<string>();
+        var emptyRoots = new HashSet<string>();
+        var projectChecks = new List<string>();
+        var launches = new List<(Settings Settings, System.Text.Json.JsonElement Request)>();
         var lateSessions = new TaskCompletionSource<Snapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
         var lateProjects = new TaskCompletionSource<string[]>(TaskCreationOptions.RunContinuationsAsynchronously);
         var delay = false;
@@ -56,8 +60,15 @@ internal static class ConnectionOptionsChecks
                 projectRequests.Add(settings);
                 if (settings == held)
                     return heldProjects.Task;
+                if (emptyRoots.Contains(settings.Root))
+                    return Task.FromResult(Array.Empty<string>());
                 return delay && settings == original
                     ? lateProjects.Task : Task.FromResult(new[] { settings.Root });
+            },
+            (settings, project, _) =>
+            {
+                projectChecks.Add(project);
+                return Task.FromResult(new ProjectCheck(missingProjects.Contains(project) ? "missing" : "ok"));
             });
 
         using var launcher = new LauncherForm(file, lists,
@@ -77,7 +88,8 @@ internal static class ConnectionOptionsChecks
                     return Task.FromException<SessionOperationResult>(new IOException("simulated disconnect"));
                 deletionRows = deletionRows!.Where(row => row.Name != name).ToArray();
                 return Task.FromResult(new SessionOperationResult("deleted"));
-            });
+            },
+            (settings, request) => launches.Add((settings, System.Text.Json.JsonSerializer.SerializeToElement(request))));
         shown = launcher;
         using var driver = new System.Windows.Forms.Timer { Interval = 20 };
         Exception? failure = null;
@@ -150,7 +162,7 @@ internal static class ConnectionOptionsChecks
 
             Rows(launcher).SelectedIndex = 0;
             Descendants(launcher).OfType<ComboBox>().Single().SelectedIndex = 0;
-            Check(Button(launcher, "再接続").Enabled && Button(launcher, "新規作成").Enabled
+            Check(Button(launcher, "再接続").Enabled && Button(launcher, "既存プロジェクトを開く").Enabled
                 && Button(launcher, "セッションを閉じる").Enabled, "Old rows were not actionable before the switch.");
             delay = true;
             Button(launcher, "更新").PerformClick();
@@ -163,7 +175,7 @@ internal static class ConnectionOptionsChecks
             Check(((Session)Rows(launcher).Items[0]).Name == next.Host
                 && Descendants(launcher).OfType<ComboBox>().Single().Items.Cast<string>().SequenceEqual([next.Root]),
                 "An abandoned response replaced the new lists.");
-            Check(!Button(launcher, "再接続").Enabled && !Button(launcher, "新規作成").Enabled
+            Check(!Button(launcher, "再接続").Enabled && !Button(launcher, "既存プロジェクトを開く").Enabled
                 && !Button(launcher, "セッションを閉じる").Enabled, "Old selections remained actionable.");
             Check(Saved() == next, "Switch did not persist the replacement.");
 
@@ -199,6 +211,7 @@ internal static class ConnectionOptionsChecks
 
             await VerifyTabs();
             await VerifyInlineEditor();
+            await VerifyOpenProject();
             VerifyLegacyMigration();
         }
 
@@ -325,6 +338,44 @@ internal static class ConnectionOptionsChecks
             Check(ProfileStore.Load(file).Profiles.Select(profile => profile.Connection).Take(2).SequenceEqual([wsl, windows]),
                 "A WSL path and a Windows path could not be saved as tabs of the same host.");
         }
+
+        async Task VerifyOpenProject()
+        {
+            var open = Button(launcher, "既存プロジェクトを開く");
+            var combo = Descendants(launcher).OfType<ComboBox>().Single();
+            var current = Saved()!;
+            combo.SelectedIndex = 0;
+            var project = (string)combo.SelectedItem!;
+            Check(open.Enabled && launches.Count == 0, "An existing project could not be selected.");
+
+            // The folder disappeared after the list was shown.
+            missingProjects.Add(project);
+            emptyRoots.Add(current.Root);
+            open.PerformClick();
+            await Until(() => Button(launcher, "更新").Enabled && Status().Contains("見つかりません"));
+            Check(launches.Count == 0 && projectChecks.SequenceEqual([project]),
+                "A vanished folder opened a terminal or was not checked.");
+            Check(!Projects(launcher).Any() && !open.Enabled && Status().Contains("開けるフォルダがありません"),
+                "The empty candidate list did not explain why nothing can be opened.");
+
+            missingProjects.Clear();
+            emptyRoots.Clear();
+            Button(launcher, "更新").PerformClick();
+            await Until(() => Button(launcher, "更新").Enabled && Projects(launcher).Any());
+            combo.SelectedIndex = 0;
+            open.PerformClick();
+            await Until(() => launches.Count == 1);
+            var (target, request) = launches[0];
+            var names = request.GetProperty("names").EnumerateArray().Select(name => name.GetString()!).ToArray();
+            Check(target == current && request.GetProperty("action").GetString() == "create"
+                && request.GetProperty("root").GetString() == current.Root
+                && request.GetProperty("project").GetString() == project
+                && names.Length == 3 && names.All(name => System.Text.RegularExpressions.Regex.IsMatch(name, @"\A[a-zA-Z0-9_-]{1,12}-[0-9a-f]{20}\z")),
+                "The existing project was not opened with generated session names.");
+            Check(projectChecks.Count == 2 && !open.Enabled, "Opening did not check the folder or allowed a duplicate request.");
+        }
+
+        string Status() => string.Join("\n", Fields(launcher).Where(field => field.AccessibleName is null).Select(field => field.Text));
 
         string EditorStatus() => Field(launcher, "接続設定の状態").Text;
 

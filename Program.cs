@@ -104,6 +104,9 @@ internal static class Remote
     internal static Task<string[]> Projects(Settings settings, CancellationToken token) =>
         Query<string[]>(settings, new { action = "projects", root = settings.Root }, token);
 
+    internal static Task<ProjectCheck> CheckProject(Settings settings, string project, CancellationToken token) =>
+        Query<ProjectCheck>(settings, new { action = "check_project", root = settings.Root, project }, token);
+
     internal static bool IsQueryError(Exception error) =>
         error is Win32Exception or IOException or TimeoutException or JsonException or OperationCanceledException;
 
@@ -149,12 +152,14 @@ internal sealed record Session(string Name, bool Running, string? ConnectionErro
 
 internal sealed record Snapshot(Session[] Sessions, bool CanAttach, bool CanStop, string Version, bool CanDelete = false);
 internal sealed record SessionOperationResult(string Outcome);
+internal sealed record ProjectCheck(string Outcome);
 
 internal sealed record ConnectionLists(
     Func<Settings, CancellationToken, Task<Snapshot>> Sessions,
-    Func<Settings, CancellationToken, Task<string[]>> Projects)
+    Func<Settings, CancellationToken, Task<string[]>> Projects,
+    Func<Settings, string, CancellationToken, Task<ProjectCheck>>? CheckProject = null)
 {
-    internal static readonly ConnectionLists Ssh = new(Remote.Sessions, Remote.Projects);
+    internal static readonly ConnectionLists Ssh = new(Remote.Sessions, Remote.Projects, Remote.CheckProject);
 
     /// <summary>Fetches both lists with the draft settings without saving them. Returns the message to show.</summary>
     internal async Task<string> Test(Settings candidate, CancellationToken token)
@@ -207,7 +212,8 @@ internal sealed class LauncherForm : Form
     private readonly Button attach = new() { Text = "再接続", AutoSize = true, Enabled = false };
     private readonly Button stop = new() { Text = "セッションを閉じる", AutoSize = true, Enabled = false };
     private readonly Button delete = new() { Text = "セッションを削除", AutoSize = true, Enabled = false };
-    private readonly Button create = new() { Text = "新規作成", AutoSize = true, Enabled = false };
+    private readonly Button openProject = new() { Text = "既存プロジェクトを開く", AutoSize = true, Enabled = false };
+    private readonly Action<Settings, object> openTerminal;
     private readonly TextBox status = new() { Dock = DockStyle.Fill, ReadOnly = true, Multiline = true, ScrollBars = ScrollBars.Vertical };
     private bool busy;
     private bool canAttach;
@@ -220,8 +226,10 @@ internal sealed class LauncherForm : Form
 
     internal LauncherForm(string settingsFile, ConnectionLists lists,
         Func<Settings, Session, bool>? confirmDelete = null,
-        Func<Settings, string, CancellationToken, Task<SessionOperationResult>>? deleteSession = null)
+        Func<Settings, string, CancellationToken, Task<SessionOperationResult>>? deleteSession = null,
+        Action<Settings, object>? openTerminal = null)
     {
+        this.openTerminal = openTerminal ?? Remote.OpenTerminal;
         this.settingsFile = settingsFile;
         this.lists = lists;
         this.confirmDelete = confirmDelete ?? ConfirmDelete;
@@ -255,7 +263,7 @@ internal sealed class LauncherForm : Form
         AddWide(layout, buttons, 4);
         projects.AccessibleName = "プロジェクト";
         layout.Controls.Add(projects, 0, 5);
-        layout.Controls.Add(create, 1, 5);
+        layout.Controls.Add(openProject, 1, 5);
         AddWide(layout, status, 6);
         Controls.Add(layout);
 
@@ -287,7 +295,7 @@ internal sealed class LauncherForm : Form
         sessions.DoubleClick += (_, _) => AttachSelected();
         stop.Click += async (_, _) => await StopSelected();
         delete.Click += async (_, _) => await DeleteSelected();
-        create.Click += (_, _) => CreateSelected();
+        openProject.Click += async (_, _) => await OpenSelected();
         FormClosed += (_, _) => closing.Cancel();
     }
 
@@ -440,7 +448,7 @@ internal sealed class LauncherForm : Form
         attach.Enabled = ready && canAttach && sessions.SelectedItem is Session { Running: true };
         stop.Enabled = ready && canStop && sessions.SelectedItem is Session { Running: true };
         delete.Enabled = ready && canDelete && sessions.SelectedItem is Session { CanDelete: true };
-        create.Enabled = ready && projects.SelectedItem is string && PendingNames.Length == 0;
+        openProject.Enabled = ready && projects.SelectedItem is string && PendingNames.Length == 0;
     }
 
     private CancellationTokenSource? InterruptRefresh()
@@ -591,7 +599,7 @@ internal sealed class LauncherForm : Form
                 else
                 {
                     messages.Add("作成結果不明。対話端末で結果を確認してください。");
-                    if (MessageBox.Show(this, "前回の端末で作成が失敗したことを確認しましたか？\n「はい」で新規作成を再開します。",
+                    if (MessageBox.Show(this, "前回の端末で作成が失敗したことを確認しましたか？\n「はい」で既存プロジェクトを開く操作を再開します。",
                             "作成結果の確認", MessageBoxButtons.YesNo, MessageBoxIcon.Question,
                             MessageBoxDefaultButton.Button2) == DialogResult.Yes)
                         pendingByHost.Remove(current.Host);
@@ -609,7 +617,7 @@ internal sealed class LauncherForm : Form
             projects.Items.AddRange(projectNames);
             projects.SelectedItem = selectedProject;
             if (projectNames.Length == 0)
-                messages.Add("検索ルート直下にプロジェクトがありません。");
+                messages.Add($"検索ルート「{current.Root}」の直下に開けるフォルダがありません。この操作ではフォルダを作成しません。");
         }
         else
             messages.Add($"プロジェクト一覧の取得失敗\n{projectError}");
@@ -709,10 +717,32 @@ internal sealed class LauncherForm : Form
             Launch(current, new { action = "attach", name = session.Name });
     }
 
-    private void CreateSelected()
+    private async Task OpenSelected()
     {
-        if (!create.Enabled || settings is not { } current || projects.SelectedItem is not string project)
+        if (!openProject.Enabled || settings is not { } current || projects.SelectedItem is not string project)
             return;
+
+        // Confirm the folder still exists before opening a terminal. This never creates it.
+        busy = true;
+        UpdateButtons();
+        status.Text = $"「{project}」を確認中…";
+        var check = lists.CheckProject ?? Remote.CheckProject;
+        var (result, error) = await Read(() => check(current, project, closing.Token));
+        if (closing.IsCancellationRequested)
+            return;
+        busy = false;
+        if (result?.Outcome == "missing")
+        {
+            await RefreshLists($"「{project}」は検索ルート「{current.Root}」に見つかりません。フォルダは作成していません。"
+                + "候補を取得し直しました。", includeSessions: false);
+            return;
+        }
+        if (result?.Outcome != "ok")
+        {
+            status.Text = $"「{project}」を開けません。\r\n{error ?? result?.Outcome}";
+            UpdateButtons();
+            return;
+        }
 
         var prefix = Regex.Replace(project, "[^a-zA-Z0-9_-]", "-").Trim('-');
         if (prefix.Length == 0)
@@ -726,15 +756,15 @@ internal sealed class LauncherForm : Form
         {
             pendingByHost[current.Host] = names;
             status.Text += "\r\n作成後に更新して稼働を確認してください。";
-            UpdateButtons();
         }
+        UpdateButtons();
     }
 
     private bool Launch(Settings current, object request)
     {
         try
         {
-            Remote.OpenTerminal(current, request);
+            openTerminal(current, request);
             status.Text = "Windows Terminal に起動を要求しました。端末で接続結果を確認してください。";
             return true;
         }
