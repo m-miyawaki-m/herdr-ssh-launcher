@@ -2,6 +2,7 @@ namespace HerdrLauncher;
 
 internal sealed class OptionsForm : Form
 {
+    private readonly TextBox name = new() { Dock = DockStyle.Fill, MaxLength = Profile.MaxNameLength };
     private readonly TextBox host = new() { Dock = DockStyle.Fill };
     private readonly TextBox root = new() { Dock = DockStyle.Fill };
     private readonly Button test = new() { Text = "接続テスト", AutoSize = true };
@@ -12,53 +13,64 @@ internal sealed class OptionsForm : Form
     };
     private readonly CancellationTokenSource closing = new();
 
-    internal Settings? Saved { get; private set; }
+    internal Profile? Saved { get; private set; }
 
-    internal OptionsForm(Settings? current, string settingsFile, ConnectionLists lists)
+    /// <param name="persist">Stores the accepted profile. Throws <see cref="IOException"/> or
+    /// <see cref="UnauthorizedAccessException"/> when the settings file cannot be written.</param>
+    internal OptionsForm(Profile? current, string title, Action<Profile> persist, ConnectionLists lists)
     {
-        Text = "接続オプション";
+        Text = title;
         StartPosition = FormStartPosition.CenterParent;
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = MinimizeBox = ShowInTaskbar = false;
         AutoScaleMode = AutoScaleMode.Dpi;
-        ClientSize = new Size(560, 215);
+        ClientSize = new Size(560, 245);
 
+        name.Text = current?.Name ?? "";
         host.Text = current?.Host ?? "";
         root.Text = current?.Root ?? "";
+        name.AccessibleName = "タブの表示名";
         host.AccessibleName = "SSH の Host 別名";
         root.AccessibleName = "WSL の検索ルート";
+        name.PlaceholderText = "空欄なら Host 別名";
         var cancel = new Button { Text = "キャンセル", AutoSize = true, DialogResult = DialogResult.Cancel };
         CancelButton = cancel;
 
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(12), ColumnCount = 2, RowCount = 4 };
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(12), ColumnCount = 2, RowCount = 5 };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        layout.Controls.Add(new Label { Text = host.AccessibleName, AutoSize = true, Anchor = AnchorStyles.Left }, 0, 0);
-        layout.Controls.Add(host, 1, 0);
-        layout.Controls.Add(new Label { Text = root.AccessibleName, AutoSize = true, Anchor = AnchorStyles.Left }, 0, 1);
-        layout.Controls.Add(root, 1, 1);
-        layout.Controls.Add(status, 0, 2);
+        var row = 0;
+        foreach (var field in new[] { name, host, root })
+        {
+            layout.Controls.Add(new Label { Text = field.AccessibleName, AutoSize = true, Anchor = AnchorStyles.Left }, 0, row);
+            layout.Controls.Add(field, 1, row++);
+        }
+        layout.Controls.Add(status, 0, row);
         layout.SetColumnSpan(status, 2);
         var buttons = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill };
         buttons.Controls.AddRange([test, save, cancel]);
-        layout.Controls.Add(buttons, 0, 3);
+        layout.Controls.Add(buttons, 0, row + 1);
         layout.SetColumnSpan(buttons, 2);
         Controls.Add(layout);
 
+        name.TextChanged += (_, _) => status.Clear();
         host.TextChanged += (_, _) => status.Clear();
         root.TextChanged += (_, _) => status.Clear();
         test.Click += async (_, _) => await TestConnection(lists);
-        save.Click += (_, _) => SaveSettings(settingsFile);
+        save.Click += (_, _) => SaveProfile(persist);
         FormClosed += (_, _) => closing.Cancel();
     }
 
-    private Settings? ReadInput()
+    private Profile? ReadInput()
     {
-        var candidate = new Settings(host.Text.Trim(), root.Text);
+        var alias = host.Text.Trim();
+        var label = name.Text.Trim();
+        var candidate = new Profile(label.Length == 0 ? alias : label, alias, root.Text);
         if (candidate.ValidationError is not { } problem)
             return candidate;
         status.Text = problem;
@@ -67,10 +79,10 @@ internal sealed class OptionsForm : Form
 
     private async Task TestConnection(ConnectionLists lists)
     {
-        if (!test.Enabled || ReadInput() is not { } candidate)
+        if (!test.Enabled || ReadInput()?.Connection is not { } candidate)
             return;
 
-        host.Enabled = root.Enabled = test.Enabled = save.Enabled = false;
+        name.Enabled = host.Enabled = root.Enabled = test.Enabled = save.Enabled = false;
         status.Text = "接続をテスト中…";
         try
         {
@@ -88,18 +100,18 @@ internal sealed class OptionsForm : Form
         finally
         {
             if (!closing.IsCancellationRequested)
-                host.Enabled = root.Enabled = test.Enabled = save.Enabled = true;
+                name.Enabled = host.Enabled = root.Enabled = test.Enabled = save.Enabled = true;
         }
     }
 
-    private void SaveSettings(string settingsFile)
+    private void SaveProfile(Action<Profile> persist)
     {
         if (!save.Enabled || ReadInput() is not { } candidate)
             return;
 
         try
         {
-            candidate.Save(settingsFile);
+            persist(candidate);
             Saved = candidate;
             DialogResult = DialogResult.OK;
         }

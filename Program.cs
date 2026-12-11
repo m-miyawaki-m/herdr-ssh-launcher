@@ -161,12 +161,17 @@ internal sealed class LauncherForm : Form
 {
     private readonly string settingsFile;
     private readonly ConnectionLists lists;
+    private ProfileStore store;
     private Settings? settings;
-    private readonly Settings? initialDraft;
+    // The host whose sessions are listed. Tabs on the same host share the session list.
+    private string? sessionsHost;
+    private bool syncingTabs;
     private readonly Func<Settings, Session, bool> confirmDelete;
     private readonly Func<Settings, string, CancellationToken, Task<SessionOperationResult>> deleteSession;
     private CancellationTokenSource? activeRefresh;
     private readonly CancellationTokenSource closing = new();
+    private readonly TabControl tabs = new() { Dock = DockStyle.Fill, ShowToolTips = true };
+    private readonly Button addTab = new() { Text = "＋", AutoSize = true };
     private readonly ListBox sessions = new() { Dock = DockStyle.Fill };
     private readonly ComboBox projects = new() { Dock = DockStyle.Fill, DropDownStyle = ComboBoxStyle.DropDownList };
     private readonly Button options = new() { Text = "オプション", AutoSize = true };
@@ -194,42 +199,52 @@ internal sealed class LauncherForm : Form
         this.confirmDelete = confirmDelete ?? ConfirmDelete;
         this.deleteSession = deleteSession ?? ((current, name, token) =>
             Remote.Query<SessionOperationResult>(current, new { action = "delete", name }, token));
-        var saved = Settings.Load(settingsFile);
-        initialDraft = saved;
-        settings = saved?.ValidationError is null ? saved : null;
-        UpdateTitle();
-        ClientSize = new Size(620, 450);
-        MinimumSize = new Size(460, 340);
+        store = ProfileStore.Load(settingsFile);
+        ApplyActiveProfile();
+        ClientSize = new Size(620, 480);
+        MinimumSize = new Size(460, 370);
         AutoScaleMode = AutoScaleMode.Dpi;
 
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(12), ColumnCount = 2, RowCount = 5 };
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(12), ColumnCount = 2, RowCount = 6 };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 105));
-        AddWide(layout, new Label { Text = "セッション", AutoSize = true }, 0);
-        AddWide(layout, sessions, 1);
+        tabs.AccessibleName = "接続タブ";
+        addTab.AccessibleName = "接続タブを追加";
+        layout.Controls.Add(tabs, 0, 0);
+        layout.Controls.Add(addTab, 1, 0);
+        AddWide(layout, new Label { Text = "セッション", AutoSize = true }, 1);
+        AddWide(layout, sessions, 2);
         var buttons = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill };
         buttons.Controls.AddRange([refresh, attach, stop, delete, options]);
-        AddWide(layout, buttons, 2);
+        AddWide(layout, buttons, 3);
         projects.AccessibleName = "プロジェクト";
-        layout.Controls.Add(projects, 0, 3);
-        layout.Controls.Add(create, 1, 3);
-        AddWide(layout, status, 4);
+        layout.Controls.Add(projects, 0, 4);
+        layout.Controls.Add(create, 1, 4);
+        AddWide(layout, status, 5);
         Controls.Add(layout);
 
+        SyncTabs();
         UpdateButtons();
         Shown += async (_, _) =>
         {
             if (settings is null)
-                await EditSettings();
+                await EditProfile(add: false);
             else
                 await RefreshLists();
         };
-        options.Click += async (_, _) => await EditSettings();
+        tabs.SelectedIndexChanged += async (_, _) =>
+        {
+            if (!syncingTabs && tabs.SelectedIndex >= 0)
+                await SelectProfile(tabs.SelectedIndex);
+        };
+        addTab.Click += async (_, _) => await EditProfile(add: true);
+        options.Click += async (_, _) => await EditProfile(add: false);
         refresh.Click += async (_, _) => await RefreshLists();
         sessions.SelectedIndexChanged += (_, _) => UpdateButtons();
         projects.SelectedIndexChanged += (_, _) => UpdateButtons();
@@ -247,17 +262,44 @@ internal sealed class LauncherForm : Form
         panel.SetColumnSpan(control, 2);
     }
 
-    private void UpdateTitle()
+    private void ApplyActiveProfile()
     {
-        Text = settings is { } current
-            ? $"herdr SSHランチャー — {current.Host} · {current.Root}"
+        var active = store.Active;
+        settings = active?.ValidationError is null ? active?.Connection : null;
+        Text = active is not null && settings is { } current
+            ? $"herdr SSHランチャー — {active.Name}: {current.Host} · {current.Root}"
             : "herdr SSHランチャー — 接続先未設定";
+    }
+
+    private void SyncTabs()
+    {
+        syncingTabs = true;
+        try
+        {
+            while (tabs.TabPages.Count > store.Profiles.Length)
+                tabs.TabPages.RemoveAt(tabs.TabPages.Count - 1);
+            while (tabs.TabPages.Count < store.Profiles.Length)
+                tabs.TabPages.Add(new TabPage());
+            for (var index = 0; index < store.Profiles.Length; index++)
+            {
+                var profile = store.Profiles[index];
+                tabs.TabPages[index].Text = profile.Name;
+                tabs.TabPages[index].ToolTipText = $"{profile.Host} · {profile.Root}";
+            }
+            if (store.SelectedIndex >= 0)
+                tabs.SelectedIndex = store.SelectedIndex;
+        }
+        finally
+        {
+            syncingTabs = false;
+        }
     }
 
     private void UpdateButtons()
     {
         var ready = !busy && settings is not null;
-        options.Enabled = !busy || activeRefresh is not null;
+        // Tabs stay switchable while lists load, but not while a stop or delete is in progress.
+        options.Enabled = tabs.Enabled = addTab.Enabled = !busy || activeRefresh is not null;
         refresh.Enabled = ready;
         attach.Enabled = ready && canAttach && sessions.SelectedItem is Session { Running: true };
         stop.Enabled = ready && canStop && sessions.SelectedItem is Session { Running: true };
@@ -265,37 +307,93 @@ internal sealed class LauncherForm : Form
         create.Enabled = ready && projects.SelectedItem is string && PendingNames.Length == 0;
     }
 
-    private async Task EditSettings()
+    private CancellationTokenSource? InterruptRefresh()
     {
-        if (!options.Enabled)
-            return;
-
         var interrupted = activeRefresh;
         activeRefresh = null;
         interrupted?.Cancel();
+        return interrupted;
+    }
+
+    private async Task EditProfile(bool add)
+    {
+        if (!(add ? addTab : options).Enabled)
+            return;
+
+        var interrupted = InterruptRefresh();
         busy = true;
         UpdateButtons();
 
-        using var dialog = new OptionsForm(settings ?? initialDraft, settingsFile, lists);
-        var saved = dialog.ShowDialog(this) == DialogResult.OK ? dialog.Saved : null;
-        if (saved is not null)
-        {
-            settings = saved;
-            canAttach = canStop = canDelete = false;
-            sessions.Items.Clear();
-            projects.Items.Clear();
-            UpdateTitle();
-        }
+        var creating = add || store.Profiles.Length == 0;
+        var index = creating ? store.Profiles.Length : store.SelectedIndex;
+        var before = store;
+        Profile? saved;
+        using (var dialog = new OptionsForm(creating ? null : store.Active, add ? "接続タブを追加" : "接続オプション",
+                   candidate => before.Put(index, candidate).Save(settingsFile), lists))
+            saved = dialog.ShowDialog(this) == DialogResult.OK ? dialog.Saved : null;
 
         busy = false;
+        if (saved is not null)
+        {
+            store = before.Put(index, saved);
+            SyncTabs();
+            // Editing a tab reloads both lists. A new tab on the listed host keeps the shared session list.
+            await ActivateProfile(reloadSessions: !creating);
+            return;
+        }
+
         if (settings is null)
-            status.Text = "オプションから接続先と検索ルートを設定してください。";
+            status.Text = store.Profiles.Length == 0
+                ? "オプションから接続先と検索ルートを設定してください。"
+                : "このタブの接続先と検索ルートをオプションで設定してください。";
         UpdateButtons();
-        if (saved is not null || interrupted is not null)
+        if (interrupted is not null)
             await RefreshLists();
     }
 
-    private async Task RefreshLists(string? operationMessage = null)
+    private async Task SelectProfile(int index)
+    {
+        if (index == store.SelectedIndex || index >= store.Profiles.Length)
+            return;
+
+        // A late response for the previous tab is discarded by the refresh identity check.
+        InterruptRefresh();
+        busy = false;
+        store = store.Select(index);
+        string? problem = null;
+        try
+        {
+            store.Save(settingsFile);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            problem = $"選択中のタブを保存できません。\n{error.Message}";
+        }
+        await ActivateProfile(reloadSessions: false, problem);
+    }
+
+    private async Task ActivateProfile(bool reloadSessions, string? message = null)
+    {
+        ApplyActiveProfile();
+        var shared = !reloadSessions && settings is { } current && sessionsHost is { } listed
+            && string.Equals(listed, current.Host, StringComparison.OrdinalIgnoreCase);
+        if (!shared)
+        {
+            sessions.Items.Clear();
+            sessionsHost = null;
+            canAttach = canStop = canDelete = false;
+        }
+        projects.Items.Clear();
+        UpdateButtons();
+        if (settings is null)
+        {
+            status.Text = (message is null ? "" : message + "\n") + "このタブの接続先と検索ルートをオプションで設定してください。";
+            return;
+        }
+        await RefreshLists(message, includeSessions: !shared);
+    }
+
+    private async Task RefreshLists(string? operationMessage = null, bool includeSessions = true)
     {
         if (busy || settings is not { } current)
             return;
@@ -305,10 +403,16 @@ internal sealed class LauncherForm : Form
         UpdateButtons();
         var selectedSession = (sessions.SelectedItem as Session)?.Name;
         var selectedProject = projects.SelectedItem as string;
-        sessions.Items.Clear();
+        if (includeSessions)
+        {
+            sessions.Items.Clear();
+            sessionsHost = null;
+        }
         projects.Items.Clear();
         status.Text = operationMessage is null ? "一覧を取得中…" : $"{operationMessage}\n一覧を取得中…";
-        var sessionQuery = Read(() => lists.Sessions(current, request.Token));
+        var sessionQuery = includeSessions
+            ? Read(() => lists.Sessions(current, request.Token))
+            : Task.FromResult<(Snapshot? Data, string? Error)>((null, null));
         var projectQuery = Read(() => lists.Projects(current, request.Token));
         var (snapshot, sessionError) = await sessionQuery;
         var (projectNames, projectError) = await projectQuery;
@@ -321,11 +425,15 @@ internal sealed class LauncherForm : Form
         var messages = new List<string>();
         if (operationMessage is not null)
             messages.Add(operationMessage);
-        canStop = snapshot?.CanStop == true;
-        canDelete = snapshot?.CanDelete == true;
-        canAttach = snapshot?.CanAttach == true;
-        if (snapshot is not null)
+        if (!includeSessions)
+            // Same host: the session list stays; only the project candidates follow the tab.
+            messages.Add($"同じ接続先のセッション一覧を表示しています。プロジェクト候補: {current.Root}");
+        else if (snapshot is not null)
         {
+            canStop = snapshot.CanStop;
+            canDelete = snapshot.CanDelete;
+            canAttach = snapshot.CanAttach;
+            sessionsHost = current.Host;
             sessions.Items.AddRange(snapshot.Sessions);
             sessions.SelectedItem = snapshot.Sessions.FirstOrDefault(row => row.Name == selectedSession);
             messages.Add(snapshot.Sessions.Any(row => row.Running) ? snapshot.Version : "稼働中のセッションはありません。");
@@ -355,7 +463,10 @@ internal sealed class LauncherForm : Form
             }
         }
         else
+        {
+            canStop = canDelete = canAttach = false;
             messages.Add($"セッション一覧の取得失敗\n{sessionError}");
+        }
 
         if (projectNames is not null)
         {
@@ -389,7 +500,8 @@ internal sealed class LauncherForm : Form
         busy = true;
         UpdateButtons();
         if (MessageBox.Show(this,
-                $"「{target.Name}」を停止しますか？\nセッション内のペインと実行中のプロセスが終了します。保存データは残ります。",
+                $"接続先「{current.Host}」のセッション「{target.Name}」を停止しますか？\n"
+                + "セッション内のペインと実行中のプロセスが終了します。保存データは残ります。",
                 "セッションを閉じる", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
                 MessageBoxDefaultButton.Button2) != DialogResult.Yes)
         {
