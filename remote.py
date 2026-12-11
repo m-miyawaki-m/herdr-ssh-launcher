@@ -85,6 +85,46 @@ def open_project(root, name):
         raise RuntimeError(f"選択したフォルダ「{name}」が見つかりません。ランチャーで一覧を更新してください。") from None
 
 
+def folder_name_problem(name):
+    """Returns why a new project folder name is refused, or None."""
+    if not isinstance(name, str) or name == "":
+        return "フォルダ名を入力してください。"
+    if name in (".", ".."):
+        return "「.」と「..」はフォルダ名に使えません。"
+    if "/" in name or "\\" in name:
+        return "フォルダ名にパス区切り（/ や \\）は使えません。"
+    if any(ord(c) < 32 or ord(c) == 127 for c in name):
+        return "フォルダ名に制御文字は使えません。"
+    if name != name.strip():
+        return "フォルダ名の先頭と末尾に空白は使えません。"
+    if len(name.encode("utf-8")) > 255:
+        return "フォルダ名が長すぎます。"
+    return None
+
+
+def create_project(root_value, name):
+    """Creates one new folder directly under the search root. Never reuses an existing entry."""
+    problem = folder_name_problem(name)
+    if problem is not None:
+        return {"outcome": "invalid", "message": problem}
+    try:
+        root = root_path(root_value)
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    except (OSError, ValueError) as error:
+        return {"outcome": "failed", "message": f"検索ルートを開けません: {error}"}
+    try:
+        # mkdir is atomic: an existing file, folder or symlink of that name is
+        # never replaced, and concurrent requests create the folder only once.
+        os.mkdir(name, 0o777, dir_fd=fd)
+    except FileExistsError:
+        return {"outcome": "exists", "path": str(root / name)}
+    except OSError as error:
+        return {"outcome": "failed", "message": f"フォルダを作成できません: {error}"}
+    finally:
+        os.close(fd)
+    return {"outcome": "created", "path": str(root / name)}
+
+
 def create(binary, names):
     lock_dir = Path.home() / ".cache/herdr-ssh-launcher"
     lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -189,6 +229,9 @@ def main(request):
     if action == "projects":
         root = root_path(request["root"])
         print(json.dumps(sorted(p.name for p in root.iterdir() if p.is_dir())))
+        return 0
+    if action == "create_project":
+        print(json.dumps(create_project(request["root"], request["name"])))
         return 0
     if action == "check_project":
         print(json.dumps({"outcome": check_project(root_path(request["root"]), request["project"])}))

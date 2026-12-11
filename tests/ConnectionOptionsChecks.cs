@@ -22,6 +22,12 @@ internal static class ConnectionOptionsChecks
         var emptyRoots = new HashSet<string>();
         var projectChecks = new List<string>();
         var launches = new List<(Settings Settings, System.Text.Json.JsonElement Request)>();
+        var createdFolders = new List<string>();
+        var createRequests = new List<(Settings Settings, string Name)>();
+        string? nextFolderName = null;
+        Settings? askedTarget = null;
+        var lockedWhileAsking = true;
+        var failLaunch = false;
         var lateSessions = new TaskCompletionSource<Snapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
         var lateProjects = new TaskCompletionSource<string[]>(TaskCreationOptions.RunContinuationsAsynchronously);
         var delay = false;
@@ -63,7 +69,7 @@ internal static class ConnectionOptionsChecks
                 if (emptyRoots.Contains(settings.Root))
                     return Task.FromResult(Array.Empty<string>());
                 return delay && settings == original
-                    ? lateProjects.Task : Task.FromResult(new[] { settings.Root });
+                    ? lateProjects.Task : Task.FromResult(new[] { settings.Root }.Concat(createdFolders).ToArray());
             },
             (settings, project, _) =>
             {
@@ -89,7 +95,30 @@ internal static class ConnectionOptionsChecks
                 deletionRows = deletionRows!.Where(row => row.Name != name).ToArray();
                 return Task.FromResult(new SessionOperationResult("deleted"));
             },
-            (settings, request) => launches.Add((settings, System.Text.Json.JsonSerializer.SerializeToElement(request))));
+            (settings, request) =>
+            {
+                if (failLaunch)
+                    throw new IOException("simulated terminal failure");
+                launches.Add((settings, System.Text.Json.JsonSerializer.SerializeToElement(request)));
+            },
+            target =>
+            {
+                askedTarget = target;
+                lockedWhileAsking &= !Tabs(shown!).Enabled && !Button(shown!, "＋").Enabled;
+                return nextFolderName;
+            },
+            (settings, name, _) =>
+            {
+                createRequests.Add((settings, name));
+                if (name == "lost-app")
+                    return Task.FromException<ProjectCreation>(new IOException("simulated disconnect"));
+                if (name == "remote-bad")
+                    return Task.FromResult(new ProjectCreation("invalid", Message: "remote refused"));
+                if (createdFolders.Contains(name))
+                    return Task.FromResult(new ProjectCreation("exists", $"/home/example-user/example-projects/{name}"));
+                createdFolders.Add(name);
+                return Task.FromResult(new ProjectCreation("created", $"/home/example-user/example-projects/{name}"));
+            });
         shown = launcher;
         using var driver = new System.Windows.Forms.Timer { Interval = 20 };
         Exception? failure = null;
@@ -212,6 +241,7 @@ internal static class ConnectionOptionsChecks
             await VerifyTabs();
             await VerifyInlineEditor();
             await VerifyOpenProject();
+            await VerifyNewProject();
             VerifyLegacyMigration();
         }
 
@@ -373,6 +403,82 @@ internal static class ConnectionOptionsChecks
                 && names.Length == 3 && names.All(name => System.Text.RegularExpressions.Regex.IsMatch(name, @"\A[a-zA-Z0-9_-]{1,12}-[0-9a-f]{20}\z")),
                 "The existing project was not opened with generated session names.");
             Check(projectChecks.Count == 2 && !open.Enabled, "Opening did not check the folder or allowed a duplicate request.");
+        }
+
+        async Task VerifyNewProject()
+        {
+            var create = Button(launcher, "新規プロジェクト");
+            var current = Saved()!;
+            await ConfirmLaunchedSession();
+            Check(create.Enabled, "New project was not available.");
+
+            foreach (var bad in new[] { "", ".", "..", "a/b", "a\\b", " lead", "x\ny" })
+                Check(NewProjectForm.Problem(bad) is not null, $"A path-like folder name was accepted: {bad}");
+            Check(NewProjectForm.Problem("空白 ' $(x)") is null, "A plain folder name was refused.");
+
+            nextFolderName = null;
+            create.PerformClick();
+            Check(createRequests.Count == 0 && Status().Contains("取り消しました") && create.Enabled,
+                "Cancel created a folder.");
+
+            var sessionsBefore = sessionRequests.Count;
+            var launchesBefore = launches.Count;
+            nextFolderName = "new-app";
+            create.PerformClick();
+            await Until(() => launches.Count == launchesBefore + 1 && Button(launcher, "更新").Enabled);
+            var (target, request) = launches[^1];
+            Check(askedTarget == current && lockedWhileAsking && createRequests.Last() == (current, "new-app"),
+                "The folder was created for another tab or the tabs were not locked.");
+            Check(target == current && request.GetProperty("project").GetString() == "new-app"
+                && request.GetProperty("root").GetString() == current.Root
+                && request.GetProperty("action").GetString() == "create",
+                "The created folder was not opened.");
+            Check(sessionRequests.Count > sessionsBefore && Projects(launcher).Contains("new-app")
+                && (string?)Descendants(launcher).OfType<ComboBox>().Single().SelectedItem == "new-app"
+                && Status().Contains("/home/example-user/example-projects/new-app") && !create.Enabled,
+                "Lists were not updated after creating the folder.");
+            await ConfirmLaunchedSession();
+
+            launchesBefore = launches.Count;
+            create.PerformClick();
+            await Until(() => Button(launcher, "更新").Enabled && Status().Contains("作成しませんでした"));
+            Check(launches.Count == launchesBefore && createdFolders.Count(name => name == "new-app") == 1,
+                "An existing folder was reused or created twice.");
+
+            nextFolderName = "remote-bad";
+            create.PerformClick();
+            await Until(() => Button(launcher, "更新").Enabled && Status().Contains("remote refused"));
+            Check(launches.Count == launchesBefore, "A refused name opened a terminal.");
+
+            nextFolderName = "lost-app";
+            create.PerformClick();
+            await Until(() => Button(launcher, "更新").Enabled && Status().Contains("作成結果は不明"));
+            Check(createRequests.Count(item => item.Name == "lost-app") == 1 && launches.Count == launchesBefore
+                && Status().Contains("自動では再送しません") && create.Enabled,
+                "An unknown result was resent or could not be retried.");
+
+            failLaunch = true;
+            nextFolderName = "broken-start";
+            create.PerformClick();
+            await Until(() => Button(launcher, "更新").Enabled && Status().Contains("セッションを開始できませんでした"));
+            failLaunch = false;
+            var open = Button(launcher, "既存プロジェクトを開く");
+            Check(Status().Contains("/home/example-user/example-projects/broken-start") && Status().Contains("既存プロジェクトを開く")
+                && (string?)Descendants(launcher).OfType<ComboBox>().Single().SelectedItem == "broken-start" && open.Enabled,
+                "A failed start did not show the created path or allow reopening.");
+            open.PerformClick();
+            await Until(() => launches.Count == launchesBefore + 1);
+            Check(launches[^1].Request.GetProperty("project").GetString() == "broken-start",
+                "The created folder could not be reopened as an existing project.");
+        }
+
+        async Task ConfirmLaunchedSession()
+        {
+            // The fake host reports the requested session as running so the pending check clears.
+            var name = launches[^1].Request.GetProperty("names")[0].GetString()!;
+            deletionRows = [.. deletionRows!, new Session(name, true, null)];
+            Button(launcher, "更新").PerformClick();
+            await Until(() => Button(launcher, "更新").Enabled && Button(launcher, "新規プロジェクト").Enabled);
         }
 
         string Status() => string.Join("\n", Fields(launcher).Where(field => field.AccessibleName is null).Select(field => field.Text));
